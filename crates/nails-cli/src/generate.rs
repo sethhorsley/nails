@@ -524,7 +524,14 @@ fn system_test(root: &Path, name: &str) -> Result<(), String> {
     let cargo = std::fs::read_to_string(&cargo_path).map_err(|e| e.to_string())?;
     if !cargo.contains("test/system/main.rs") {
         let nails = cargo.lines().find(|l| l.starts_with("nails = ")).ok_or("Cargo.toml has no `nails = ` dependency")?;
-        let dev = nails.trim_end_matches('}').trim_end().to_string() + ", features = [\"system-tests\"] }";
+        // Add system-tests to any features the app already turns on (postgres).
+        let dev = match nails.find("features = [") {
+            Some(i) => {
+                let at = i + "features = [".len();
+                format!("{}\"system-tests\", {}", &nails[..at], &nails[at..])
+            }
+            None => nails.trim_end_matches('}').trim_end().to_string() + ", features = [\"system-tests\"] }",
+        };
         let block = format!(
             "# System tests drive headless Chrome; the feature stays out of the app binary.\n[dev-dependencies]\n{dev}\n\n# `nails test:system` runs test/system, one test at a time.\n[[test]]\nname = \"system\"\npath = \"test/system/main.rs\"\n\n"
         );

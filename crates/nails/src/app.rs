@@ -98,6 +98,14 @@ impl Application {
     pub(crate) fn boot_for_test(self) -> Arc<AppState> {
         let root = std::env::current_dir().expect("current directory");
         crate::log_to_file(root.join("log/test.log"));
+        let config = crate::db::Config::load_file(&root, "test").unwrap_or_else(|e| panic!("{e}"));
+        if let crate::db::Config::Postgres(_) = config {
+            // One shared database: schema and fixtures load once and are
+            // committed; each test then runs inside a transaction that rolls back.
+            recreate_test_database(&config, &self.migrations);
+            crate::testing::load_fixtures(&root.join("test/fixtures")).unwrap_or_else(|e| panic!("loading fixtures: {e}"));
+            return self.test_state(root);
+        }
         crate::record::establish_connection(":memory:");
         let migrations = self.migrations.clone();
         let fixtures = root.join("test/fixtures");
@@ -116,6 +124,11 @@ impl Application {
     pub(crate) fn boot_for_system_test(self) -> Arc<AppState> {
         let root = std::env::current_dir().expect("current directory");
         crate::log_to_file(root.join("log/test.log"));
+        let config = crate::db::Config::load_file(&root, "test").unwrap_or_else(|e| panic!("{e}"));
+        if let crate::db::Config::Postgres(_) = config {
+            recreate_test_database(&config, &self.migrations);
+            return self.test_state(root);
+        }
         let db = root.join("tmp/system_test.sqlite3");
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
@@ -277,6 +290,20 @@ fn serve(state: Arc<AppState>, bind: &str, port: &str) {
         };
         axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown).await.expect("server");
     });
+}
+
+/// Drops and recreates the test database, then loads the schema, like
+/// `bin/rails db:test:prepare`. Refuses any database whose name doesn't say
+/// "test", since it is about to be dropped.
+fn recreate_test_database(config: &crate::db::Config, migrations: &[Migration]) {
+    let name = config.name();
+    assert!(
+        name.contains("test"),
+        "refusing to drop database {name:?} for the test suite: the `test` database in config/database.yml must have \"test\" in its name"
+    );
+    crate::db::drop_database(config).and_then(|_| crate::db::create_database(config)).unwrap_or_else(|e| panic!("recreating the test database: {e}"));
+    crate::record::establish(config.clone());
+    migration::migrate(migrations).and_then(|_| crate::jobs::ensure_table()).unwrap_or_else(|e| panic!("loading the schema: {e}"));
 }
 
 /// Serves the app on a random local port from a background thread, for

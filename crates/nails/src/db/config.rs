@@ -26,6 +26,13 @@ impl Config {
         if let Ok(path) = std::env::var("DATABASE_PATH") {
             return Ok(Config::Sqlite(PathBuf::from(path)));
         }
+        Self::load_file(root, env)
+    }
+
+    /// `config/database.yml` alone, ignoring the environment variables. The
+    /// test suite uses this, so a `DATABASE_URL` exported for development
+    /// can never point it at a database it would wipe.
+    pub fn load_file(root: &Path, env: &str) -> Result<Config> {
         let file = root.join("config/database.yml");
         if file.exists() {
             let source = std::fs::read_to_string(&file)?;

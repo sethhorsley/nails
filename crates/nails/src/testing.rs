@@ -142,6 +142,14 @@ fn load_fixture_file(c: &Connection, file: &Path) -> Result<()> {
         let sql = format!("INSERT INTO \"{table}\" ({names}) VALUES ({marks})");
         c.execute(&sql, &row.into_values().collect::<Vec<_>>())?;
     }
+    // Rails' reset_pk_sequence!: new records get ids above the fixtures'.
+    // (SQLite's AUTOINCREMENT already continues from the largest id.)
+    if c.dialect() == crate::db::Dialect::Postgres {
+        c.execute(
+            &format!("SELECT setval(pg_get_serial_sequence(?, 'id'), COALESCE((SELECT MAX(\"id\") FROM \"{table}\"), 0) + 1, false)"),
+            &[crate::db::ToValue::to_value(&format!("\"{table}\""))],
+        )?;
+    }
     Ok(())
 }
 

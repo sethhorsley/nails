@@ -166,6 +166,11 @@ development:
 `bigserial` ids, `bigint` references, `timestamp(6)` and `numeric` columns,
 and `db/schema.sql` comes from `pg_dump`, like Rails' `structure.sql`.
 
+With a Postgres `test:` database, `nails test` recreates it on each run
+(its name must contain "test"), loads the fixtures once, and rolls each test
+back, like Rails' transactional tests. `DATABASE_URL` is ignored there, so it
+can't point the suite at another database.
+
 ### Tests
 
 `nails test` runs `test/`. Each test gets its own database, loaded with the
@@ -316,7 +321,6 @@ Generators: `scaffold`, `model`, `migration`, `controller`, `job`, `mailer`,
 - A console that keeps variables between lines
 - Kamal deploys
 - MySQL
-- Running an app's test suite on Postgres (it uses in-memory SQLite for now)
 - `nails dbconsole` for Postgres
 
 ## Working on Nails
