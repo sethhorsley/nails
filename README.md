@@ -70,6 +70,7 @@ blog/
 │           └── show.json.jinja
 ├── config/
 │   ├── credentials.yml.enc
+│   ├── database.yml
 │   ├── master.key           # git-ignored
 │   └── routes.rs
 ├── db/
@@ -200,12 +201,17 @@ use Jinja call syntax. This is the scaffold's `index.html.jinja`:
 
 ### Databases
 
-Apps use SQLite by default (`storage/<env>.sqlite3`). For Postgres, turn on
-the feature and add `config/database.yml`, as in Rails:
+Apps use SQLite by default, with the databases in `storage/<env>.sqlite3`.
+For Postgres, pass `-d postgresql` (or `--database=postgresql`), as in Rails:
 
-```toml
-nails = { path = "...", features = ["postgres"] }
+```sh
+nails new blog -d postgresql
+cd blog
+nails db:create     # blog_development
 ```
+
+That turns on the `postgres` feature in `Cargo.toml` and writes a
+`config/database.yml` for a server on localhost:
 
 ```yaml
 default: &default
@@ -215,12 +221,21 @@ default: &default
 development:
   <<: *default
   database: blog_development
+
+test:
+  <<: *default
+  database: blog_test
 ```
 
-`DATABASE_URL` overrides the file, for example in production. Then
-`nails db:create` and `nails db:migrate`. On Postgres, migrations create
-`bigserial` ids, `bigint` references, `timestamp(6)` and `numeric` columns,
-and `db/schema.sql` comes from `pg_dump`, like Rails' `structure.sql`.
+Add `username`, `password` or `port` there if your server needs them. Every
+app gets a `config/database.yml`; a SQLite app's says `adapter: sqlite3`.
+`DATABASE_URL` overrides the file, for example in production, and
+`nails dbconsole` opens `psql` or `sqlite3` on whichever database the app
+would use.
+
+On Postgres, migrations create `bigserial` ids, `bigint` references,
+`timestamp(6)` and `numeric` columns, and `db/schema.sql` comes from
+`pg_dump`, like Rails' `structure.sql`.
 
 With a Postgres `test:` database, `nails test` recreates it on each run
 (its name must contain "test"), loads the fixtures once, and rolls each test
@@ -316,6 +331,7 @@ A failing system test saves a screenshot to `tmp/screenshots/`.
 | `<%= yield %>` / `content_for :title` | `{{ yield }}` / `{{ content_for("title", "...") }}` |
 | `link_to`, `button_to`, `form_with` | same names, Jinja call syntax |
 | `rails new --api` | `nails new --api` (no sessions, CSRF or views) |
+| `rails new -d postgresql` | `nails new -d postgresql` |
 
 ### Jobs and mail
 
@@ -353,7 +369,7 @@ A failing system test saves a screenshot to `tmp/screenshots/`.
 | `bin/rails runner "Post.count"` | `nails runner 'Post::count()?'` |
 | `bin/rails generate script backfill` | `nails g script backfill` → `nails runner script/backfill.rs` |
 | `bin/rails console` | `nails console` (one expression per line, no saved variables) |
-| `bin/rails dbconsole` | `nails dbconsole` (sqlite3) |
+| `bin/rails dbconsole` | `nails dbconsole` (psql or sqlite3) |
 | `config/credentials.yml.enc` + `master.key` | same files (AES-128-GCM; YAML payload, not Rails-interchangeable) |
 | `bin/rails credentials:edit -e production` | `nails credentials:edit -e production` |
 | `Rails.application.credentials.dig(:aws, :key)` | `nails::credentials().get("aws.key")` |
@@ -361,6 +377,28 @@ A failing system test saves a screenshot to `tmp/screenshots/`.
 Generators: `scaffold`, `model`, `migration`, `controller`, `job`, `mailer`,
 `script` and `system_test`. Field types: `string`, `text`, `integer`, `float`,
 `decimal`, `boolean`, `date`, `datetime` and `references`.
+
+## How Nails compares
+
+**[Loco](https://loco.rs)** is also a Rails-inspired Rust framework, with a
+CLI, generators, workers and mailers. The differences:
+
+- Loco app code is async. In Nails, models and controllers are plain
+  synchronous functions, like Rails.
+- Loco uses SeaORM, with entity files and SeaORM's query API. Nails has its
+  own Active Record layer: `Post::find`, `has_many`, `through`, polymorphic
+  associations, callbacks and `includes`.
+- Loco is shaped by Rails but has its own layout and names. Nails copies Rails
+  as closely as Rust allows: the same app layout, generators, `db:` tasks,
+  fixtures, `assert_select`, system tests, credentials, `console` and
+  `dbconsole`.
+- Loco is older, with releases and a community. Nails is new.
+
+**[Rust on Nails](https://rust-on-nails.com)** has a similar name but is a
+guide and starter template for a full-stack Rust architecture (axum, Postgres,
+typed SQL, migrations, deployment). It isn't a framework and has no
+generators or ORM. You assemble the pieces yourself. The two projects aren't
+related.
 
 ## Workspace layout
 
@@ -399,7 +437,6 @@ nails/
 - A console that keeps variables between lines
 - Kamal deploys
 - MySQL
-- `nails dbconsole` for Postgres
 
 ## Working on Nails
 
