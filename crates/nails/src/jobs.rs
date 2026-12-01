@@ -14,8 +14,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::DateTime;
-use crate::error::{Error, Result};
 use crate::db::{Dialect, ToValue};
+use crate::error::{Error, Result};
 use crate::record::with_connection;
 
 /// A background job. Its fields are the job's arguments and are stored as
@@ -262,13 +262,29 @@ fn execute(job: Claimed) -> Result<()> {
             let wait = (job.attempts as i64).pow(4) + 2;
             let at = now + TimeDelta::seconds(wait);
             with_connection(|c| {
-                c.execute("UPDATE nails_jobs SET claimed_at = NULL, scheduled_at = ?, last_error = ? WHERE id = ?", &[at.to_value(), e.to_string().to_value(), job.id.to_value()])
+                c.execute(
+                    "UPDATE nails_jobs SET claimed_at = NULL, scheduled_at = ?, last_error = ? WHERE id = ?",
+                    &[at.to_value(), e.to_string().to_value(), job.id.to_value()],
+                )
             })?;
-            crate::log(format!("{tag} Retrying {name} (Job ID: {}) after {} attempts in {wait} seconds, due to a {} ({e}).", job.id, job.attempts, e.class_name()));
+            crate::log(format!(
+                "{tag} Retrying {name} (Job ID: {}) after {} attempts in {wait} seconds, due to a {} ({e}).",
+                job.id,
+                job.attempts,
+                e.class_name()
+            ));
         }
         Err(e) => {
-            with_connection(|c| c.execute("UPDATE nails_jobs SET failed_at = ?, last_error = ? WHERE id = ?", &[now.to_value(), e.to_string().to_value(), job.id.to_value()]))?;
-            crate::log(format!("{tag} Error performing {name} (Job ID: {}) from NailsQueue({}) in {:.1}ms: {} ({e})", job.id, job.queue, ms(started), e.class_name()));
+            with_connection(|c| {
+                c.execute("UPDATE nails_jobs SET failed_at = ?, last_error = ? WHERE id = ?", &[now.to_value(), e.to_string().to_value(), job.id.to_value()])
+            })?;
+            crate::log(format!(
+                "{tag} Error performing {name} (Job ID: {}) from NailsQueue({}) in {:.1}ms: {} ({e})",
+                job.id,
+                job.queue,
+                ms(started),
+                e.class_name()
+            ));
         }
     }
     Ok(())

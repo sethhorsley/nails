@@ -160,11 +160,7 @@ impl Ctx {
     }
 
     /// `respond_to do |format| format.html { ... }; format.json { ... } end`
-    pub fn respond_to(
-        &mut self,
-        html: impl FnOnce(&mut Ctx) -> Result<Response>,
-        json: impl FnOnce(&mut Ctx) -> Result<Response>,
-    ) -> Result<Response> {
+    pub fn respond_to(&mut self, html: impl FnOnce(&mut Ctx) -> Result<Response>, json: impl FnOnce(&mut Ctx) -> Result<Response>) -> Result<Response> {
         if self.wants_json() { json(self) } else { html(self) }
     }
 

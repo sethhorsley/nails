@@ -93,11 +93,7 @@ impl Config {
                     let path = rest.split_once('/').map(|(_, p)| p).unwrap_or_default();
                     return path.split('?').next().unwrap_or_default().to_string();
                 }
-                conninfo
-                    .split(' ')
-                    .find_map(|p| p.strip_prefix("dbname="))
-                    .map(|v| v.trim_matches('\'').to_string())
-                    .unwrap_or_default()
+                conninfo.split(' ').find_map(|p| p.strip_prefix("dbname=")).map(|v| v.trim_matches('\'').to_string()).unwrap_or_default()
             }
         }
     }
@@ -152,10 +148,7 @@ production:
     #[test]
     fn reads_each_environment() {
         let root = Path::new("/app");
-        assert_eq!(
-            Config::from_yaml(root, YAML, "development").unwrap(),
-            Config::Postgres("dbname='blog_development' host='localhost' user='wes'".into())
-        );
+        assert_eq!(Config::from_yaml(root, YAML, "development").unwrap(), Config::Postgres("dbname='blog_development' host='localhost' user='wes'".into()));
         assert_eq!(Config::from_yaml(root, YAML, "test").unwrap(), Config::Sqlite("/app/storage/test.sqlite3".into()));
         let production = Config::from_yaml(root, YAML, "production").unwrap();
         assert_eq!(production, Config::Postgres("postgres://app:secret@db.internal/blog".into()));

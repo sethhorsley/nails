@@ -51,16 +51,7 @@ pub struct Message {
 impl Mail {
     /// `Mail::new("user_mailer/welcome")` renders `app/views/user_mailer/welcome.*`.
     pub fn new(template: &str) -> Self {
-        Self {
-            template: template.to_string(),
-            to: vec![],
-            cc: vec![],
-            bcc: vec![],
-            from: None,
-            reply_to: None,
-            subject: None,
-            locals: Value::from(()),
-        }
+        Self { template: template.to_string(), to: vec![], cc: vec![], bcc: vec![], from: None, reply_to: None, subject: None, locals: Value::from(()) }
     }
 
     pub fn to(mut self, address: &str) -> Self {
@@ -250,20 +241,41 @@ pub(crate) fn inbox(root: &std::path::Path, path: &str) -> Option<Response> {
     let rest = path.strip_prefix("/nails/mails")?;
     let dir = root.join("tmp/mails");
     let style = "body{font-family:system-ui,sans-serif;margin:0;color:#261b23}header{background:#c52f24;color:#fff;padding:1rem 2rem}h1{margin:0;font-size:1.4rem}main{padding:1rem 2rem}table{border-collapse:collapse;width:100%}td,th{padding:.4rem .6rem;border-bottom:1px solid #eee;text-align:left}a{color:#c52f24}iframe{width:100%;height:60vh;border:1px solid #ddd}pre{background:#f6f6f6;padding:1rem;white-space:pre-wrap}dl{display:grid;grid-template-columns:max-content 1fr;gap:.2rem 1rem}dt{font-weight:600}";
-    let page = |title: &str, body: String| Response::html(200, format!("<!DOCTYPE html><html><head><title>{0}</title><style>{style}</style></head><body><header><h1>{0}</h1></header><main>{body}</main></body></html>", h(title)));
+    let page = |title: &str, body: String| {
+        Response::html(
+            200,
+            format!(
+                "<!DOCTYPE html><html><head><title>{0}</title><style>{style}</style></head><body><header><h1>{0}</h1></header><main>{body}</main></body></html>",
+                h(title)
+            ),
+        )
+    };
     let read = |file: &std::path::Path| -> Option<Message> { serde_json::from_slice(&std::fs::read(file).ok()?).ok() };
 
     let id = rest.trim_matches('/');
     if id.is_empty() {
-        let mut files: Vec<_> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
+        let mut files: Vec<_> =
+            std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
         files.sort();
         files.reverse();
         let rows: String = files
             .iter()
             .filter_map(|f| Some((f.file_stem()?.to_string_lossy().into_owned(), read(f)?)))
-            .map(|(id, m)| format!("<tr><td><a href=\"/nails/mails/{id}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td></tr>", h(&m.subject), h(&m.to.join(", ")), h(&m.mailer), h(&m.date)))
+            .map(|(id, m)| {
+                format!(
+                    "<tr><td><a href=\"/nails/mails/{id}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    h(&m.subject),
+                    h(&m.to.join(", ")),
+                    h(&m.mailer),
+                    h(&m.date)
+                )
+            })
             .collect();
-        let body = if rows.is_empty() { "<p>No mail delivered yet.</p>".to_string() } else { format!("<table><tr><th>Subject</th><th>To</th><th>Mailer</th><th>Date</th></tr>{rows}</table>") };
+        let body = if rows.is_empty() {
+            "<p>No mail delivered yet.</p>".to_string()
+        } else {
+            format!("<table><tr><th>Subject</th><th>To</th><th>Mailer</th><th>Date</th></tr>{rows}</table>")
+        };
         return Some(page("Mail inbox", body));
     }
     if id.contains('/') || id.contains("..") {

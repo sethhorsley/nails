@@ -202,14 +202,22 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         let (scope, kind) = match &a.as_name {
             Some(as_name) => {
                 let type_column = format!("{as_name}_type");
-                let variant = if a.one { quote! { HasOneAs } } else { quote! { HasManyAs } };
+                let variant = if a.one {
+                    quote! { HasOneAs }
+                } else {
+                    quote! { HasManyAs }
+                };
                 (
                     quote! { .scoped(#fk, self.id).scoped_text(#type_column, #model_name) },
                     quote! { ::nails::AssociationKind::#variant { foreign_key: #fk, type_column: #type_column, type_name: #model_name } },
                 )
             }
             None => {
-                let variant = if a.one { quote! { HasOne } } else { quote! { HasMany } };
+                let variant = if a.one {
+                    quote! { HasOne }
+                } else {
+                    quote! { HasMany }
+                };
                 (quote! { .scoped(#fk, self.id) }, quote! { ::nails::AssociationKind::#variant { foreign_key: #fk } })
             }
         };

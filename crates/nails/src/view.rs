@@ -99,7 +99,6 @@ fn environment(app: Arc<AppState>, host: String, token: String, state: Arc<Mutex
     });
     env.set_keep_trailing_newline(true);
 
-
     // Route helpers: posts_path(), post_path(post), post_url(post, format="json") ...
     for name in app.routes.names().map(str::to_string).collect::<Vec<_>>() {
         for (suffix, prefix) in [("path", String::new()), ("url", host.clone())] {

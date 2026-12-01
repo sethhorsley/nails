@@ -284,9 +284,7 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
 
     /// `Post.find(id)`, raising RecordNotFound (404) when missing.
     fn find(id: i64) -> Result<Self> {
-        Self::query().where_eq("id", id).limit(1).first()?.ok_or_else(|| {
-            Error::RecordNotFound(format!("Couldn't find {} with 'id'={id}", Self::MODEL_NAME))
-        })
+        Self::query().where_eq("id", id).limit(1).first()?.ok_or_else(|| Error::RecordNotFound(format!("Couldn't find {} with 'id'={id}", Self::MODEL_NAME)))
     }
 
     /// `Post.find_by(title: "Hello")`
@@ -366,9 +364,17 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
         transaction(|| {
             let creating = self.is_new_record();
             self.before_save()?;
-            if creating { self.before_create()? } else { self.before_update()? }
+            if creating {
+                self.before_create()?
+            } else {
+                self.before_update()?
+            }
             self.persist(creating)?;
-            if creating { self.after_create()? } else { self.after_update()? }
+            if creating {
+                self.after_create()?
+            } else {
+                self.after_update()?
+            }
             self.after_save()
         })
     }
@@ -694,10 +700,7 @@ impl Errors {
     }
 
     pub fn full_messages(&self) -> Vec<String> {
-        self.entries
-            .iter()
-            .map(|(attr, msg)| if attr == "base" { msg.clone() } else { format!("{} {msg}", humanize(attr)) })
-            .collect()
+        self.entries.iter().map(|(attr, msg)| if attr == "base" { msg.clone() } else { format!("{} {msg}", humanize(attr)) }).collect()
     }
 
     /// `validates :title, presence: true`

@@ -250,11 +250,7 @@ pub struct Row {
 
 impl Row {
     pub fn get<T: FromValue>(&self, column: &str) -> Result<T> {
-        let i = self
-            .columns
-            .iter()
-            .position(|c| c == column)
-            .ok_or_else(|| Error::Database(format!("no column named {column:?} in the result")))?;
+        let i = self.columns.iter().position(|c| c == column).ok_or_else(|| Error::Database(format!("no column named {column:?} in the result")))?;
         T::from_value(&self.values[i]).map_err(|e| Error::Database(format!("column {column:?}: {e}")))
     }
 
@@ -479,10 +475,8 @@ impl Connection {
     pub fn table_exists(&self, table: &str) -> Result<bool> {
         match self.dialect() {
             Dialect::Sqlite => self.query_row("SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?", &[table.to_value()]),
-            Dialect::Postgres => self.query_row(
-                "SELECT COUNT(*) > 0 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?",
-                &[table.to_value()],
-            ),
+            Dialect::Postgres => self
+                .query_row("SELECT COUNT(*) > 0 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?", &[table.to_value()]),
         }
     }
 
@@ -490,7 +484,9 @@ impl Connection {
     pub fn tables(&self) -> Result<Vec<String>> {
         let sql = match self.dialect() {
             Dialect::Sqlite => "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-            Dialect::Postgres => "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' ORDER BY table_name",
+            Dialect::Postgres => {
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' ORDER BY table_name"
+            }
         };
         self.query(sql, &[])?.iter().map(|r| r.get_index(0)).collect()
     }
@@ -545,7 +541,10 @@ impl Connection {
     pub(crate) fn schema_statements(&self, config: &Config) -> Result<Vec<String>> {
         match (&self.backend, config) {
             (Backend::Sqlite(_), _) => self
-                .query("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, name", &[])?
+                .query(
+                    "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, name",
+                    &[],
+                )?
                 .iter()
                 .map(|r| r.get_index(0))
                 .collect(),
@@ -567,7 +566,16 @@ mod tests {
         c.execute_batch("CREATE TABLE t (n integer, f float, s varchar, b boolean, at datetime(6), d date, bin blob, missing varchar)").unwrap();
         let at = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap().and_hms_micro_opt(13, 4, 5, 123_456).unwrap();
         let d = at.date();
-        let params = [7i64.to_value(), 1.5.to_value(), "hi".to_value(), true.to_value(), at.to_value(), d.to_value(), vec![1u8, 2].to_value(), None::<String>.to_value()];
+        let params = [
+            7i64.to_value(),
+            1.5.to_value(),
+            "hi".to_value(),
+            true.to_value(),
+            at.to_value(),
+            d.to_value(),
+            vec![1u8, 2].to_value(),
+            None::<String>.to_value(),
+        ];
         c.execute("INSERT INTO t VALUES (?, ?, ?, ?, ?, ?, ?, ?)", &params).unwrap();
         let row = &c.query("SELECT * FROM t", &[]).unwrap()[0];
         assert_eq!(row.get::<i64>("n").unwrap(), 7);

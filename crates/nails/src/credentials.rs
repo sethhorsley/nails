@@ -110,7 +110,8 @@ pub fn read(root: &Path, env: &str) -> Result<Option<String>> {
     let Ok(message) = std::fs::read_to_string(&file) else {
         return Ok(None);
     };
-    let key = read_key(&key_path).ok_or_else(|| Error::Other(format!("Missing encryption key to decrypt {}. Set NAILS_MASTER_KEY or create {}.", file.display(), key_path.display())))?;
+    let key = read_key(&key_path)
+        .ok_or_else(|| Error::Other(format!("Missing encryption key to decrypt {}. Set NAILS_MASTER_KEY or create {}.", file.display(), key_path.display())))?;
     let plain = decrypt(&message, &key)?;
     String::from_utf8(plain).map(Some).map_err(|_| Error::Other("credentials are not UTF-8".into()))
 }

@@ -97,7 +97,11 @@ fn create_tags(m: &mut Schema) {
 }
 
 fn migrations() -> Vec<Migration> {
-    vec![Migration::new("1", "CreatePosts", create_posts), Migration::new("2", "CreateComments", create_comments), Migration::new("3", "CreateTags", create_tags)]
+    vec![
+        Migration::new("1", "CreatePosts", create_posts),
+        Migration::new("2", "CreateComments", create_comments),
+        Migration::new("3", "CreateTags", create_tags),
+    ]
 }
 
 fn params(pairs: &[(&str, &str)]) -> Params {
@@ -136,7 +140,9 @@ fn postgres() {
     // Validations that query, and the unique index behind them.
     let duplicate = Post::create(&params(&[("title", "Hello")]));
     assert!(matches!(duplicate, Err(Error::RecordInvalid(_))));
-    let raw = with_connection(|c| c.execute("INSERT INTO posts (title, created_at, updated_at) VALUES (?, ?, ?)", &["Hello".to_value(), nails::now().to_value(), nails::now().to_value()]));
+    let raw = with_connection(|c| {
+        c.execute("INSERT INTO posts (title, created_at, updated_at) VALUES (?, ?, ?)", &["Hello".to_value(), nails::now().to_value(), nails::now().to_value()])
+    });
     assert!(matches!(raw, Err(Error::Database(ref m)) if m.contains("unique")), "{raw:?}");
 
     // Updates and associations.
@@ -169,7 +175,12 @@ fn postgres() {
     assert_eq!((Post::where_eq("title", "Outer").count().unwrap(), Post::where_eq("title", "Inner").count().unwrap()), (1, 0));
 
     // Foreign keys are enforced, but deferrable for fixtures.
-    let orphan = with_connection(|c| c.execute("INSERT INTO comments (post_id, body, created_at, updated_at) VALUES (?, ?, ?, ?)", &[999.to_value(), "x".to_value(), nails::now().to_value(), nails::now().to_value()]));
+    let orphan = with_connection(|c| {
+        c.execute(
+            "INSERT INTO comments (post_id, body, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            &[999.to_value(), "x".to_value(), nails::now().to_value(), nails::now().to_value()],
+        )
+    });
     assert!(orphan.is_err());
     let dir = std::env::temp_dir().join(format!("nails_pg_fixtures_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

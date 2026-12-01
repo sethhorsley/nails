@@ -278,7 +278,12 @@ impl Routes {
             .routes
             .iter()
             .map(|r| {
-                [r.name.clone().unwrap_or_default(), r.verb.to_string(), format!("{}(.:format)", r.pattern), format!("{}#{}", controller_dir(&r.controller_class), r.action)]
+                [
+                    r.name.clone().unwrap_or_default(),
+                    r.verb.to_string(),
+                    format!("{}(.:format)", r.pattern),
+                    format!("{}#{}", controller_dir(&r.controller_class), r.action),
+                ]
             })
             .collect();
         let header = ["Prefix".to_string(), "Verb".into(), "URI Pattern".into(), "Controller#Action".into()];

@@ -13,8 +13,8 @@ pub mod app;
 pub mod assoc;
 pub mod controller;
 pub mod cookies;
-pub mod db;
 pub mod credentials;
+pub mod db;
 pub mod error;
 pub mod jobs;
 pub mod mailer;
@@ -93,13 +93,13 @@ pub mod health {
 /// Everything a controller or model file needs: `use nails::prelude::*;`
 pub mod prelude {
     pub use crate::{
-        Association, Callbacks, Controller, Ctx, Date, DateTime, Error, Errors, Job, Loaded, Mail, Model, Params, Relation, Response, Result,
-        Routes, ToParam, Validations, context, transaction,
+        Association, Callbacks, Controller, Ctx, Date, DateTime, Error, Errors, Job, Loaded, Mail, Model, Params, Relation, Response, Result, Routes, ToParam,
+        Validations, context, transaction,
     };
 }
 
 #[doc(hidden)]
 pub mod __private {
-    pub use serde_json;
     pub use serde;
+    pub use serde_json;
 }

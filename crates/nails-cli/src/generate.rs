@@ -190,7 +190,9 @@ impl Field {
 fn timestamp(root: &Path) -> String {
     let mut ts: u64 = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string().parse().unwrap();
     // Two migrations generated in the same second still get distinct versions.
-    let taken = |v: u64| std::fs::read_dir(root.join("db/migrate")).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with(&v.to_string()));
+    let taken = |v: u64| {
+        std::fs::read_dir(root.join("db/migrate")).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with(&v.to_string()))
+    };
     while taken(ts) {
         ts += 1;
     }
@@ -251,7 +253,6 @@ fn is_api(root: &Path) -> bool {
     std::fs::read_to_string(application_file(root)).is_ok_and(|m| m.contains(".api_only()"))
 }
 
-
 /// Makes sure the app has a test suite. Apps from before Nails had tests keep
 /// everything in src/main.rs; split that into src/lib.rs so tests can link it.
 fn ensure_test_setup(root: &Path) -> Result<(), String> {
@@ -268,7 +269,9 @@ fn ensure_test_setup(root: &Path) -> Result<(), String> {
             .map(|l| if l.starts_with("mod ") { format!("pub {l}\n") } else { format!("{l}\n") })
             .collect();
         let chain = main[start..end].trim_end();
-        let lib = format!("// The app's code, compiled as a library so the binary and the tests share it.\n\n{mods}\npub fn application() -> nails::Application {{\n    {chain}\n}}\n");
+        let lib = format!(
+            "// The app's code, compiled as a library so the binary and the tests share it.\n\n{mods}\npub fn application() -> nails::Application {{\n    {chain}\n}}\n"
+        );
         std::fs::write(root.join("src/lib.rs"), lib).map_err(|e| e.to_string())?;
         std::fs::write(root.join("src/main.rs"), fill(crate::templates::app::MAIN_RS)).map_err(|e| e.to_string())?;
         println!("     \x1b[1;33mconvert\x1b[0m  src/main.rs -> src/lib.rs + src/main.rs");
@@ -316,12 +319,7 @@ fn model(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
     let fixture_fields = if fixture_fields.is_empty() { "  # column: value\n".to_string() } else { fixture_fields };
     create_file(root, &format!("test/fixtures/{}.yml", n.plural), &format!("{}\n", n.fill(t::FIXTURE).replace("__FIELDS__", &fixture_fields).trim_end()))?;
 
-    let struct_fields: String = fields
-        .iter()
-        .map(|f| {
-            format!("{}    pub {}: {},\n", f.belongs_to_attribute(), f.column(), f.rust_type())
-        })
-        .collect();
+    let struct_fields: String = fields.iter().map(|f| format!("{}    pub {}: {},\n", f.belongs_to_attribute(), f.column(), f.rust_type())).collect();
     create_file(root, &format!("app/models/{}.rs", n.singular), &n.fill(t::MODEL).replace("__FIELDS__", &struct_fields))?;
     append_line(root, "app/models/mod.rs", &format!("pub mod {};", n.singular))?;
     append_line(root, "app/models/mod.rs", &format!("pub use {}::{};", n.singular, n.class))
@@ -335,7 +333,10 @@ fn scaffold(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
     println!("      \x1b[1;32minvoke\x1b[0m  resource_route");
     if is_api(root) {
         // API apps have no new/edit forms, like `resources` under config.api_only.
-        add_route(root, &format!("    r.resources_only::<{}Controller>({:?}, &[\"index\", \"show\", \"create\", \"update\", \"destroy\"]);", n.plural_class, n.plural))?;
+        add_route(
+            root,
+            &format!("    r.resources_only::<{}Controller>({:?}, &[\"index\", \"show\", \"create\", \"update\", \"destroy\"]);", n.plural_class, n.plural),
+        )?;
     } else {
         add_route(root, &format!("    r.resources::<{}Controller>({:?});", n.plural_class, n.plural))?;
     }
@@ -374,7 +375,14 @@ fn scaffold(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
         .collect();
     let form_fields: String = fields
         .iter()
-        .map(|f| format!("  <div>\n    {{{{ label({:?}, style=\"display: block\") }}}}\n    {{{{ {}({:?}) }}}}\n  </div>\n\n", f.column(), f.form_helper(), f.column()))
+        .map(|f| {
+            format!(
+                "  <div>\n    {{{{ label({:?}, style=\"display: block\") }}}}\n    {{{{ {}({:?}) }}}}\n  </div>\n\n",
+                f.column(),
+                f.form_helper(),
+                f.column()
+            )
+        })
         .collect();
 
     let views = format!("app/views/{}", n.plural);
@@ -424,7 +432,9 @@ fn controller(root: &Path, name: &str, actions: &[String]) -> Result<(), String>
     let file = format!("{snake}_controller");
     let mut fns = String::new();
     for action in actions {
-        fns.push_str(&format!("    // GET /{snake}/{action}\n    pub fn {action}(c: &mut Ctx) -> Result<Response> {{\n        c.render(context! {{}})\n    }}\n\n"));
+        fns.push_str(&format!(
+            "    // GET /{snake}/{action}\n    pub fn {action}(c: &mut Ctx) -> Result<Response> {{\n        c.render(context! {{}})\n    }}\n\n"
+        ));
     }
     let body = t::PLAIN_CONTROLLER.replace("__PLURAL_CLASS__", &class).replace("__ACTIONS__", &format!("{}\n", fns.trim_end()));
     create_file(root, &format!("app/controllers/{file}.rs"), &body)?;

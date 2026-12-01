@@ -63,7 +63,11 @@ pub fn server(root: &Path, args: &[String]) -> Result<(), String> {
             if now != snapshot {
                 sleep(Duration::from_millis(150)); // let editors finish writing
                 let settled = scan(root);
-                let changed = settled.iter().find(|(p, t)| snapshot.get(*p) != Some(t)).map(|(p, _)| p.clone()).or_else(|| snapshot.keys().find(|p| !settled.contains_key(*p)).cloned());
+                let changed = settled
+                    .iter()
+                    .find(|(p, t)| snapshot.get(*p) != Some(t))
+                    .map(|(p, _)| p.clone())
+                    .or_else(|| snapshot.keys().find(|p| !settled.contains_key(*p)).cloned());
                 snapshot = settled;
                 let what = changed.map(|p| p.strip_prefix(root).unwrap_or(&p).display().to_string()).unwrap_or_default();
                 println!("\n=> {what} changed; rebuilding...");
@@ -165,10 +169,12 @@ impl ErrorPage {
 
     fn start(addr: &str, output: &str) -> Option<Self> {
         // The old server may take a moment to release the port.
-        let listener = (0..40).find_map(|_| TcpListener::bind(addr).ok().or_else(|| {
-            sleep(Duration::from_millis(50));
-            None
-        }))?;
+        let listener = (0..40).find_map(|_| {
+            TcpListener::bind(addr).ok().or_else(|| {
+                sleep(Duration::from_millis(50));
+                None
+            })
+        })?;
         listener.set_nonblocking(true).ok()?;
         let stop = Arc::new(AtomicBool::new(false));
         let body = Arc::new(std::sync::Mutex::new(Self::render(output)));
@@ -182,7 +188,11 @@ impl ErrorPage {
                         let mut buf = [0u8; 4096];
                         let _ = stream.read(&mut buf);
                         let page = b.lock().unwrap().clone();
-                        let _ = write!(stream, "HTTP/1.1 500 Internal Server Error\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{page}", page.len());
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 500 Internal Server Error\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{page}",
+                            page.len()
+                        );
                     }
                     Err(_) => sleep(Duration::from_millis(50)),
                 }

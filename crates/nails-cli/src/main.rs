@@ -110,15 +110,14 @@ fn cargo(root: &Path, cargo_args: &[&str], app_args: &[String]) {
 /// The app's crate name, from Cargo.toml.
 pub fn package_name(root: &Path) -> Result<String, String> {
     let cargo = std::fs::read_to_string(root.join("Cargo.toml")).map_err(|e| e.to_string())?;
-    cargo
-        .lines()
-        .find_map(|l| l.strip_prefix("name = ").map(|v| v.trim_matches('"').replace('-', "_")))
-        .ok_or_else(|| "Cargo.toml has no package name".into())
+    cargo.lines().find_map(|l| l.strip_prefix("name = ").map(|v| v.trim_matches('"').replace('-', "_"))).ok_or_else(|| "Cargo.toml has no package name".into())
 }
 
 /// Where the `nails` crate lives, for the generated app's Cargo.toml.
 pub fn framework_path() -> PathBuf {
-    std::env::var("NAILS_PATH").map(PathBuf::from).unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../nails").canonicalize().expect("nails crate path"))
+    std::env::var("NAILS_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../nails").canonicalize().expect("nails crate path"))
 }
 
 /// Writes a file, printing Rails' `create` line. Never overwrites.

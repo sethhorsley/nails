@@ -86,7 +86,8 @@ fn yaml_to_value(v: &serde_yaml::Value) -> Value {
 /// Inserts every `test/fixtures/<table>.yml`. Foreign keys are checked only
 /// after all tables load, since fixtures may reference each other in any order.
 pub fn load_fixtures(dir: &Path) -> Result<()> {
-    let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "yml")).collect();
+    let mut files: Vec<_> =
+        std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "yml")).collect();
     files.sort();
     with_connection(|c| {
         c.without_foreign_keys(|| {

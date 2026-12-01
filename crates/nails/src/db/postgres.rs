@@ -251,9 +251,8 @@ impl ToSql for Numeric {
 
 impl<'a> FromSql<'a> for Numeric {
     fn from_sql(_: &Type, raw: &'a [u8]) -> std::result::Result<Self, BoxError> {
-        let word = |i: usize| -> std::result::Result<u16, BoxError> {
-            Ok(u16::from_be_bytes(raw.get(i * 2..i * 2 + 2).ok_or("truncated numeric")?.try_into()?))
-        };
+        let word =
+            |i: usize| -> std::result::Result<u16, BoxError> { Ok(u16::from_be_bytes(raw.get(i * 2..i * 2 + 2).ok_or("truncated numeric")?.try_into()?)) };
         let (ndigits, weight, sign) = (word(0)? as usize, word(1)? as i16, word(2)?);
         if sign == NUMERIC_NAN {
             return Ok(Numeric(f64::NAN));

@@ -329,12 +329,7 @@ fn flag(args: &[String], names: &[&str]) -> Option<String> {
 }
 
 fn step_arg(args: &[String]) -> usize {
-    args.iter()
-        .find_map(|a| a.strip_prefix("STEP="))
-        .map(str::to_string)
-        .or_else(|| std::env::var("STEP").ok())
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1)
+    args.iter().find_map(|a| a.strip_prefix("STEP=")).map(str::to_string).or_else(|| std::env::var("STEP").ok()).and_then(|s| s.parse().ok()).unwrap_or(1)
 }
 
 /// Rails' lookup: `SECRET_KEY_BASE`, then `tmp/local_secret.txt` in
@@ -344,7 +339,8 @@ fn secret_key_base(root: &Path, env: &str) -> Vec<u8> {
         return s.into_bytes();
     }
     if env != "development" && env != "test" {
-        let from_credentials = crate::credentials::read(root, env).ok().flatten().and_then(|y| crate::credentials::Credentials::parse(&y).ok()).and_then(|c| c.secret_key_base());
+        let from_credentials =
+            crate::credentials::read(root, env).ok().flatten().and_then(|y| crate::credentials::Credentials::parse(&y).ok()).and_then(|c| c.secret_key_base());
         return match from_credentials {
             Some(s) => s.into_bytes(),
             None => {
@@ -517,7 +513,8 @@ pub(crate) fn dispatch(app: Arc<AppState>, request: Request, body: Vec<u8>) -> R
         }
     }
 
-    let mut session = if app.api_only { Session::default() } else { Session::load(request.header("cookie"), &app.session_cookie_name(), &app.cookie_encryption_key) };
+    let mut session =
+        if app.api_only { Session::default() } else { Session::load(request.header("cookie"), &app.session_cookie_name(), &app.cookie_encryption_key) };
     let cookies = crate::cookies::Cookies::new(request.header("cookie"), app.cookie_signing_key, app.cookie_encryption_key);
     let flash_now: BTreeMap<String, String> = session.remove("_flash").and_then(|f| serde_json::from_str(&f).ok()).unwrap_or_default();
 
@@ -550,7 +547,11 @@ pub(crate) fn dispatch(app: Arc<AppState>, request: Request, body: Vec<u8>) -> R
 
     // protect_from_forgery with: :exception
     // Like Rails, forgery protection is off in the test environment.
-    let result = if !app.api_only && app.env != "test" && !ctx.request.is_get() && !ctx.session.verify_csrf(ctx.params.get("authenticity_token").or(ctx.request.header("x-csrf-token"))) {
+    let result = if !app.api_only
+        && app.env != "test"
+        && !ctx.request.is_get()
+        && !ctx.session.verify_csrf(ctx.params.get("authenticity_token").or(ctx.request.header("x-csrf-token")))
+    {
         Err(Error::InvalidAuthenticityToken)
     } else {
         (route.handler)(&mut ctx)
@@ -619,7 +620,8 @@ fn error_response(app: &AppState, ctx: &Ctx, e: &Error) -> Response {
         return Response::new(status, "application/json; charset=utf-8", body.to_string());
     }
     if app.env != "development" {
-        let page = std::fs::read_to_string(app.root.join(format!("public/{status}.html"))).unwrap_or_else(|_| format!("<h1>{status} {}</h1>", status_text(status)));
+        let page =
+            std::fs::read_to_string(app.root.join(format!("public/{status}.html"))).unwrap_or_else(|_| format!("<h1>{status} {}</h1>", status_text(status)));
         return Response::html(status, page);
     }
     let html = format!(
@@ -642,7 +644,16 @@ fn routing_error(app: &AppState, verb: &str, path: &str) -> Response {
         .routes
         .all()
         .iter()
-        .map(|r| format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}#{}</td></tr>", r.name.clone().map(|n| format!("{n}_path")).unwrap_or_default(), r.verb, h(&r.pattern), r.controller, r.action))
+        .map(|r| {
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}#{}</td></tr>",
+                r.name.clone().map(|n| format!("{n}_path")).unwrap_or_default(),
+                r.verb,
+                h(&r.pattern),
+                r.controller,
+                r.action
+            )
+        })
         .collect();
     let html = format!(
         "<!DOCTYPE html><html><head><title>Action Controller: Exception caught</title><style>{PAGE_STYLE}</style></head><body><header><h1>Routing Error</h1></header><main><p>No route matches [{verb}] \"{}\"</p><h2>Routes</h2><p>Routes match in priority from top to bottom</p><table><tr><th>Helper</th><th>HTTP Verb</th><th>Path</th><th>Controller#Action</th></tr>{rows}</table></main></body></html>",

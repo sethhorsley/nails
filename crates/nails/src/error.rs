@@ -52,9 +52,7 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::RecordNotFound(m) | Error::ParameterMissing(m) | Error::ActionNotFound(m) | Error::Other(m) => {
-                f.write_str(m)
-            }
+            Error::RecordNotFound(m) | Error::ParameterMissing(m) | Error::ActionNotFound(m) | Error::Other(m) => f.write_str(m),
             Error::RecordInvalid(e) => write!(f, "Validation failed: {}", e.full_messages().join(", ")),
             Error::InvalidAuthenticityToken => f.write_str("Can't verify CSRF token authenticity."),
             Error::Database(e) => write!(f, "{e}"),

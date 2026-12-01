@@ -12,7 +12,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
     let root = PathBuf::from(path);
     if root.join("Cargo.toml").exists() {
-        return Err(format!("Can't initialize a new Nails application within the directory of another, please change to a non-Nails directory first.\n({path} already has a Cargo.toml)"));
+        return Err(format!(
+            "Can't initialize a new Nails application within the directory of another, please change to a non-Nails directory first.\n({path} already has a Cargo.toml)"
+        ));
     }
     let dir = root.file_name().and_then(|n| n.to_str()).ok_or("invalid app path")?;
     let name: String = dir.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
@@ -20,7 +22,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let nails = framework_path();
     let api = args.iter().any(|a| a == "--api");
 
-    let fill = |s: &str| s.replace("__APP__", &name).replace("__TITLE__", &title).replace("__NAILS_PATH__", &nails.display().to_string()).replace("__VERSION__", crate::VERSION);
+    let fill = |s: &str| {
+        s.replace("__APP__", &name).replace("__TITLE__", &title).replace("__NAILS_PATH__", &nails.display().to_string()).replace("__VERSION__", crate::VERSION)
+    };
 
     let files: &[(&str, &str)] = &[
         ("Cargo.toml", t::CARGO_TOML),
@@ -57,7 +61,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         if api && html_only.contains(rel) {
             continue;
         }
-        let contents = if api && *rel == "src/lib.rs" { contents.replace("        .seeds(seeds::run)\n", "        .seeds(seeds::run)\n        .api_only()\n") } else { contents.to_string() };
+        let contents = if api && *rel == "src/lib.rs" {
+            contents.replace("        .seeds(seeds::run)\n", "        .seeds(seeds::run)\n        .api_only()\n")
+        } else {
+            contents.to_string()
+        };
         create_file(&root, rel, &fill(&contents))?;
     }
     for (code, message) in [

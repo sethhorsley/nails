@@ -3,8 +3,8 @@
 
 use std::time::Instant;
 
-use crate::error::{Error, Result};
 use crate::db::{Dialect, ToValue};
+use crate::error::{Error, Result};
 use crate::record::with_connection;
 
 /// One entry in `db/migrate/mod.rs`.
@@ -280,7 +280,9 @@ impl Op {
                 sql
             }
             Op::DropTable { name } => vec![format!("DROP TABLE \"{name}\"")],
-            Op::AddColumn { table, column } => vec![format!("ALTER TABLE \"{table}\" ADD \"{}\" {}", column.name, column.to_sql(dialect).split_once(' ').unwrap().1)],
+            Op::AddColumn { table, column } => {
+                vec![format!("ALTER TABLE \"{table}\" ADD \"{}\" {}", column.name, column.to_sql(dialect).split_once(' ').unwrap().1)]
+            }
             Op::RemoveColumn { table, column, .. } => vec![format!("ALTER TABLE \"{table}\" DROP COLUMN \"{column}\"")],
             Op::RenameColumn { table, from, to } => vec![format!("ALTER TABLE \"{table}\" RENAME COLUMN \"{from}\" TO \"{to}\"")],
             Op::AddIndex { table, columns, unique } => {
@@ -335,7 +337,9 @@ fn run(migration: &Migration, direction_up: bool) -> Result<()> {
             .ops
             .iter()
             .rev()
-            .map(|op| op.invert().ok_or_else(|| Error::Other(format!("ActiveRecord::IrreversibleMigration: {} cannot be reverted automatically", op.describe()))))
+            .map(|op| {
+                op.invert().ok_or_else(|| Error::Other(format!("ActiveRecord::IrreversibleMigration: {} cannot be reverted automatically", op.describe())))
+            })
             .collect::<Result<_>>()?
     };
     let label = if direction_up { ("migrating", "migrated") } else { ("reverting", "reverted") };

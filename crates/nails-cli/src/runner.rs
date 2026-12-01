@@ -54,7 +54,8 @@ pub fn runner(root: &Path, args: &[String]) -> Result<(), String> {
     if target.ends_with(".rs") {
         let stem = Path::new(target).file_stem().and_then(|s| s.to_str()).ok_or("bad script path")?.to_string();
         register_script(root, &stem, target)?;
-        let status = Command::new("cargo").args(["run", "--quiet", "--example", &stem, "--"]).args(&args[1..]).current_dir(root).status().map_err(|e| e.to_string())?;
+        let status =
+            Command::new("cargo").args(["run", "--quiet", "--example", &stem, "--"]).args(&args[1..]).current_dir(root).status().map_err(|e| e.to_string())?;
         std::process::exit(status.code().unwrap_or(1));
     }
     if !run_code(root, target, false)? {
@@ -121,6 +122,7 @@ pub fn console(root: &Path) -> Result<(), String> {
 pub fn dbconsole(root: &Path) -> Result<(), String> {
     let env = std::env::var("NAILS_ENV").unwrap_or_else(|_| "development".into());
     let db = std::env::var("DATABASE_PATH").unwrap_or_else(|_| root.join(format!("storage/{env}.sqlite3")).display().to_string());
-    let status = Command::new("sqlite3").arg(&db).status().map_err(|_| "Couldn't find database client: sqlite3. Check your $PATH and try again.".to_string())?;
+    let status =
+        Command::new("sqlite3").arg(&db).status().map_err(|_| "Couldn't find database client: sqlite3. Check your $PATH and try again.".to_string())?;
     std::process::exit(status.code().unwrap_or(0));
 }

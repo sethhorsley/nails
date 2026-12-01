@@ -91,7 +91,8 @@ const FIND: &str = "const find = (xpath) => { const r = document.evaluate(xpath,
 
 /// Tags the current document before an action, so the next one can be told
 /// apart, and notes when a navigation starts.
-const MARK_PAGE: &str = "window.__nailsPage = true; window.__nailsLeaving = false; window.addEventListener('beforeunload', () => { window.__nailsLeaving = true; });";
+const MARK_PAGE: &str =
+    "window.__nailsPage = true; window.__nailsLeaving = false; window.addEventListener('beforeunload', () => { window.__nailsLeaving = true; });";
 
 /// A browser session against a fresh copy of the fixtures. When a test fails,
 /// a screenshot of the page is saved to `tmp/screenshots/`.
@@ -146,9 +147,7 @@ impl SystemTest {
     #[track_caller]
     pub fn click_on(&self, text: &str) {
         let q = xpath_literal(text);
-        let xpath = format!(
-            "//a[normalize-space()={q}] | //button[normalize-space()={q}] | //input[(@type='submit' or @type='button') and @value={q}]"
-        );
+        let xpath = format!("//a[normalize-space()={q}] | //button[normalize-space()={q}] | //input[(@type='submit' or @type='button') and @value={q}]");
         let script = format!("(() => {{ {FIND} const el = find({}); if (!el) return false; {MARK_PAGE} el.click(); return true; }})()", js(&xpath));
         assert!(self.act(&script), "Unable to find link or button {text:?}");
         let started = Instant::now();

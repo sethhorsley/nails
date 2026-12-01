@@ -3,8 +3,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use nails::prelude::*;
 use nails::db::ToValue;
+use nails::prelude::*;
 use nails::{Jobs, record::with_connection};
 use serde::{Deserialize, Serialize};
 

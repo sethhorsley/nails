@@ -124,9 +124,8 @@ fn associations_and_includes() {
     assert_eq!(Post::query().where_in("id", &[]).count().unwrap(), 0);
 
     // includes: 1 query for posts + 1 per association, however many posts
-    let loaded = assert_queries_count(4, || {
-        Post::query().order("id").includes(Post::COMMENTS).includes(Post::TAGS).includes(Post::USER).load_included().unwrap()
-    });
+    let loaded =
+        assert_queries_count(4, || Post::query().order("id").includes(Post::COMMENTS).includes(Post::TAGS).includes(Post::USER).load_included().unwrap());
     let loaded = assert_queries_count(0, || loaded);
     assert_eq!(loaded.iter().map(|p| p.many(Post::COMMENTS).len()).collect::<Vec<_>>(), [0, 1, 2]);
     assert_eq!(loaded.iter().map(|p| p.many(Post::TAGS).len()).collect::<Vec<_>>(), [1, 1, 2]);
