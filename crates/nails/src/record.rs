@@ -307,20 +307,20 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
 
     /// `Post.find(id)`, raising RecordNotFound (404) when missing.
     fn find(id: i64) -> Result<Self> {
-        Self::query().where_eq("id", id).limit(1).first()?.ok_or_else(|| Error::RecordNotFound(format!("Couldn't find {} with 'id'={id}", Self::MODEL_NAME)))
+        Self::query().where_eq("id", id).take()?.ok_or_else(|| Error::RecordNotFound(format!("Couldn't find {} with 'id'={id}", Self::MODEL_NAME)))
     }
 
     /// `Post.find_by(title: "Hello")`
     fn find_by(column: &str, value: impl ToValue) -> Result<Option<Self>> {
-        Self::query().where_eq(column, value).limit(1).first()
+        Self::query().where_eq(column, value).take()
     }
 
     fn first() -> Result<Option<Self>> {
-        Self::query().order("id ASC").first()
+        Self::query().first()
     }
 
     fn last() -> Result<Option<Self>> {
-        Self::query().order("id DESC").first()
+        Self::query().last()
     }
 
     fn count() -> Result<i64> {
@@ -328,7 +328,7 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
     }
 
     fn exists(id: i64) -> Result<bool> {
-        Ok(Self::query().where_eq("id", id).count()? > 0)
+        Self::query().where_eq("id", id).exists()
     }
 
     // -- Building ----------------------------------------------------------
@@ -340,8 +340,8 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
         record
     }
 
-    /// `Post.create(post_params)`: returns the record whether or not it saved,
-    /// like Rails. Use `create_bang` for the raising version.
+    /// `Post.create!(post_params)`: returns the saved record, or
+    /// `Error::RecordInvalid` when validation fails.
     fn create(attributes: &Params) -> Result<Self> {
         let mut record = Self::new(attributes);
         record.save()?;
@@ -634,6 +634,9 @@ impl<M: Model> Relation<M> {
             sql.push_str(&format!(" LIMIT {l}"));
         }
         if let Some(o) = self.offset {
+            if self.limit.is_none() && matches!(database_config(), Some(Config::Sqlite(_))) {
+                sql.push_str(" LIMIT -1");
+            }
             sql.push_str(&format!(" OFFSET {o}"));
         }
         sql
@@ -693,14 +696,47 @@ impl<M: Model> Relation<M> {
         Ok(records)
     }
 
+    /// Orders by primary key when no order is set, like Rails.
+    fn ordered(self) -> Self {
+        if self.order.is_some() {
+            return self;
+        }
+        let id = format!("{}.\"id\" ASC", quote_ident(M::TABLE));
+        self.order_sql(&id)
+    }
+
     pub fn first(self) -> Result<Option<M>> {
+        self.ordered().take()
+    }
+
+    /// A record in whatever order the database returns, with no implicit order.
+    pub fn take(self) -> Result<Option<M>> {
         let rel = if self.limit.is_none() { self.limit(1) } else { self };
         Ok(rel.load()?.into_iter().next())
     }
 
-    pub fn count(self) -> Result<i64> {
+    /// The first record in reverse order. With a limit or offset, loads them
+    /// and takes the last, as Rails does.
+    pub fn last(mut self) -> Result<Option<M>> {
+        if self.limit.is_some() || self.offset.is_some() {
+            return Ok(self.ordered().load()?.pop());
+        }
+        self.order = Some(match &self.order {
+            None => format!("{}.\"id\" DESC", quote_ident(M::TABLE)),
+            Some(o) => reverse_order(o).ok_or_else(|| Error::IrreversibleOrder(format!("Order {o:?} cannot be reversed automatically")))?,
+        });
+        self.first()
+    }
+
+    /// With a limit or offset, counts a subquery so `limit(10).count` is at most 10.
+    pub fn count(mut self) -> Result<i64> {
         self.check()?;
-        let sql = format!("SELECT COUNT(*){}", self.sql_from());
+        let sql = if self.limit.is_some() || self.offset.is_some() {
+            self.order = None;
+            format!("SELECT COUNT(*) FROM ({}) subquery_for_count", self.select_sql("1 AS one"))
+        } else {
+            format!("SELECT COUNT(*){}", self.sql_from())
+        };
         let started = Instant::now();
         let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
         let n = with_connection(|c| c.query_row(&sql, &values))?;
@@ -709,8 +745,41 @@ impl<M: Model> Relation<M> {
     }
 
     pub fn exists(self) -> Result<bool> {
-        Ok(self.limit(1).count()? > 0)
+        self.check()?;
+        let mut rel = self.limit(1);
+        rel.order = None;
+        let sql = rel.select_sql("1 AS one");
+        let started = Instant::now();
+        let values: Vec<Value> = rel.binds.iter().map(|(_, v)| v.clone()).collect();
+        let found = with_connection(|c| Ok(!c.query(&sql, &values)?.is_empty()))?;
+        log_sql(&format!("{} Exists?", M::MODEL_NAME), &sql, &rel.binds, started);
+        Ok(found)
     }
+}
+
+/// Flips each term of an order `safe_order` accepts; `None` for anything else.
+fn reverse_order(order: &str) -> Option<String> {
+    let terms = safe_order(order)?
+        .split(", ")
+        .map(|term| {
+            let mut words: Vec<&str> = term.split(' ').collect();
+            if !matches!(words.get(1), Some(&("ASC" | "DESC"))) {
+                words.insert(1, "ASC");
+            }
+            let flipped: Vec<&str> = words
+                .into_iter()
+                .map(|w| match w {
+                    "ASC" => "DESC",
+                    "DESC" => "ASC",
+                    "FIRST" => "LAST",
+                    "LAST" => "FIRST",
+                    w => w,
+                })
+                .collect();
+            flipped.join(" ")
+        })
+        .collect::<Vec<_>>();
+    Some(terms.join(", "))
 }
 
 fn safe_order(order: &str) -> Option<String> {
@@ -862,11 +931,16 @@ impl Errors {
         }
     }
 
-    /// `validates :slug, uniqueness: true`
+    /// `validates :slug, uniqueness: true`. A failed lookup is logged and
+    /// added as an error, so the save fails instead of letting a duplicate in.
     pub fn validates_uniqueness_of<M: Model>(&mut self, record: &M, attribute: &str, value: impl ToValue) {
-        let rel = M::where_eq(attribute, value).where_("id != ?", &[&record.id()]);
-        if rel.exists().unwrap_or(false) {
-            self.add(attribute, "has already been taken");
+        match M::where_eq(attribute, value).where_("id != ?", &[&record.id()]).exists() {
+            Ok(false) => {}
+            Ok(true) => self.add(attribute, "has already been taken"),
+            Err(e) => {
+                crate::log(format!("Uniqueness check on {}.{attribute} failed: {e}", M::MODEL_NAME));
+                self.add(attribute, "could not be validated");
+            }
         }
     }
 
