@@ -221,41 +221,58 @@ impl Controller for __PLURAL_CLASS__Controller {
         c.render(context! { __SINGULAR__ })
     }
 
-    // POST /__PLURAL__
+    // POST /__PLURAL__ or /__PLURAL__.json
     fn create(c: &mut Ctx) -> Result<Response> {
         let mut __SINGULAR__ = __CLASS__::new(&__SINGULAR___params(c)?);
 
         match __SINGULAR__.save() {
-            Ok(()) => {
-                c.flash("notice", "__HUMAN__ was successfully created.");
-                c.redirect_to(c.path_for("__SINGULAR__", &__SINGULAR__))
-            }
-            Err(Error::RecordInvalid(errors)) => c.render_status("new", 422, context! { __SINGULAR__, errors }),
+            Ok(()) => c.respond_to(
+                |c| {
+                    c.flash("notice", "__HUMAN__ was successfully created.");
+                    c.redirect_to(c.path_for("__SINGULAR__", &__SINGULAR__))
+                },
+                |c| Ok(c.render_status("show", 201, context! { __SINGULAR__ })?.location(&c.url_for("__SINGULAR__", &__SINGULAR__))),
+            ),
+            Err(Error::RecordInvalid(errors)) => c.respond_to(
+                |c| c.render_status("new", 422, context! { __SINGULAR__, errors }),
+                |c| c.render_json(422, &errors.as_json()),
+            ),
             Err(e) => Err(e),
         }
     }
 
-    // PATCH/PUT /__PLURAL__/1
+    // PATCH/PUT /__PLURAL__/1 or /__PLURAL__/1.json
     fn update(c: &mut Ctx) -> Result<Response> {
         let mut __SINGULAR__ = set___SINGULAR__(c)?;
 
         match __SINGULAR__.update(&__SINGULAR___params(c)?) {
-            Ok(()) => {
-                c.flash("notice", "__HUMAN__ was successfully updated.");
-                c.redirect_to_status(c.path_for("__SINGULAR__", &__SINGULAR__), 303)
-            }
-            Err(Error::RecordInvalid(errors)) => c.render_status("edit", 422, context! { __SINGULAR__, errors }),
+            Ok(()) => c.respond_to(
+                |c| {
+                    c.flash("notice", "__HUMAN__ was successfully updated.");
+                    c.redirect_to_status(c.path_for("__SINGULAR__", &__SINGULAR__), 303)
+                },
+                |c| Ok(c.render_status("show", 200, context! { __SINGULAR__ })?.location(&c.url_for("__SINGULAR__", &__SINGULAR__))),
+            ),
+            Err(Error::RecordInvalid(errors)) => c.respond_to(
+                |c| c.render_status("edit", 422, context! { __SINGULAR__, errors }),
+                |c| c.render_json(422, &errors.as_json()),
+            ),
             Err(e) => Err(e),
         }
     }
 
-    // DELETE /__PLURAL__/1
+    // DELETE /__PLURAL__/1 or /__PLURAL__/1.json
     fn destroy(c: &mut Ctx) -> Result<Response> {
         let __SINGULAR__ = set___SINGULAR__(c)?;
         __SINGULAR__.destroy()?;
 
-        c.flash("notice", "__HUMAN__ was successfully destroyed.");
-        c.redirect_to_status(c.path("__PLURAL__"), 303)
+        c.respond_to(
+            |c| {
+                c.flash("notice", "__HUMAN__ was successfully destroyed.");
+                c.redirect_to_status(c.path("__PLURAL__"), 303)
+            },
+            |c| c.head(204),
+        )
     }
 }
 
@@ -349,6 +366,80 @@ __FIELDS__  <div>
   </div>
 {{ end_form() }}
 "##;
+
+    pub const API_CONTROLLER: &str = r##"use nails::prelude::*;
+
+use crate::app::models::__CLASS__;
+
+pub struct __PLURAL_CLASS__Controller;
+
+impl Controller for __PLURAL_CLASS__Controller {
+    // GET /__PLURAL__
+    fn index(c: &mut Ctx) -> Result<Response> {
+        let __PLURAL__ = __CLASS__::all()?;
+        c.render_json(200, &__PLURAL__)
+    }
+
+    // GET /__PLURAL__/1
+    fn show(c: &mut Ctx) -> Result<Response> {
+        let __SINGULAR__ = set___SINGULAR__(c)?;
+        c.render_json(200, &__SINGULAR__)
+    }
+
+    // POST /__PLURAL__
+    fn create(c: &mut Ctx) -> Result<Response> {
+        let mut __SINGULAR__ = __CLASS__::new(&__SINGULAR___params(c)?);
+
+        match __SINGULAR__.save() {
+            Ok(()) => Ok(c.render_json(201, &__SINGULAR__)?.location(&c.url_for("__SINGULAR__", &__SINGULAR__))),
+            Err(Error::RecordInvalid(errors)) => c.render_json(422, &errors.as_json()),
+            Err(e) => Err(e),
+        }
+    }
+
+    // PATCH/PUT /__PLURAL__/1
+    fn update(c: &mut Ctx) -> Result<Response> {
+        let mut __SINGULAR__ = set___SINGULAR__(c)?;
+
+        match __SINGULAR__.update(&__SINGULAR___params(c)?) {
+            Ok(()) => c.render_json(200, &__SINGULAR__),
+            Err(Error::RecordInvalid(errors)) => c.render_json(422, &errors.as_json()),
+            Err(e) => Err(e),
+        }
+    }
+
+    // DELETE /__PLURAL__/1
+    fn destroy(c: &mut Ctx) -> Result<Response> {
+        set___SINGULAR__(c)?.destroy()?;
+        c.head(204)
+    }
+}
+
+// Use callbacks to share common setup or constraints between actions.
+fn set___SINGULAR__(c: &Ctx) -> Result<__CLASS__> {
+    __CLASS__::find(c.params().id()?)
+}
+
+// Only allow a list of trusted parameters through.
+fn __SINGULAR___params(c: &Ctx) -> Result<Params> {
+    c.params().expect("__SINGULAR__", &[__PERMIT__])
+}
+"##;
+
+    pub const INDEX_JSON: &str = r##"[{% for __SINGULAR__ in __PLURAL__ %}
+{% include "__PLURAL__/___SINGULAR__.json.jinja" %}{% if not loop.last %},{% endif %}
+{% endfor %}]
+"##;
+
+    pub const SHOW_JSON: &str = r##"{% include "__PLURAL__/___SINGULAR__.json.jinja" %}
+"##;
+
+    pub const PARTIAL_JSON: &str = r##"{
+  "id": {{ __SINGULAR__.id }},
+__ATTRIBUTES__  "created_at": {{ __SINGULAR__.created_at }},
+  "updated_at": {{ __SINGULAR__.updated_at }},
+  "url": {{ __SINGULAR___url(__SINGULAR__, format="json") }}
+}"##;
 
     pub const PLAIN_CONTROLLER: &str = r##"use nails::prelude::*;
 

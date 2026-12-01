@@ -560,6 +560,15 @@ impl Errors {
         self.entries.iter().filter(|(a, _)| a == attribute).map(|(_, m)| m.as_str()).collect()
     }
 
+    /// `render json: @post.errors` -> `{"title": ["can't be blank"]}`
+    pub fn as_json(&self) -> BTreeMap<String, Vec<String>> {
+        let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (a, m) in &self.entries {
+            map.entry(a.clone()).or_default().push(m.clone());
+        }
+        map
+    }
+
     pub fn full_messages(&self) -> Vec<String> {
         self.entries
             .iter()

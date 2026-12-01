@@ -97,6 +97,11 @@ impl Response {
         Self::html(status, body).header("location", location)
     }
 
+    /// `location: @post`
+    pub fn location(self, url: &str) -> Self {
+        self.header("location", url)
+    }
+
     pub fn header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_ascii_lowercase(), value.to_string()));
         self
@@ -137,6 +142,8 @@ pub struct Ctx {
     /// `PostsController`
     pub controller_class: String,
     pub action_name: String,
+    /// `request.format`: `html` or `json`, from the `.json` extension or the Accept header.
+    pub format: String,
     pub(crate) app: Arc<AppState>,
     pub(crate) log_lines: Vec<String>,
 }
@@ -144,6 +151,24 @@ pub struct Ctx {
 impl Ctx {
     pub fn params(&self) -> &Params {
         &self.params
+    }
+
+    pub fn wants_json(&self) -> bool {
+        self.format == "json"
+    }
+
+    /// `respond_to do |format| format.html { ... }; format.json { ... } end`
+    pub fn respond_to(
+        &mut self,
+        html: impl FnOnce(&mut Ctx) -> Result<Response>,
+        json: impl FnOnce(&mut Ctx) -> Result<Response>,
+    ) -> Result<Response> {
+        if self.wants_json() { json(self) } else { html(self) }
+    }
+
+    /// `post_url(@post)`: an absolute URL for the `Location` header.
+    pub fn url_for(&self, name: &str, record: &impl ToParam) -> String {
+        format!("http://{}{}", self.request.header("host").unwrap_or("localhost"), self.path_for(name, record))
     }
 
     /// `only: [:edit, :update]` for filters: `c.action_in(&["edit", "update"])`.
@@ -201,8 +226,14 @@ impl Ctx {
         let started = Instant::now();
         let (body, log) = crate::view::render_page(self, template, locals)?;
         self.log_lines.extend(log);
-        self.log_lines.push(format!("  Rendered {template}.html.jinja within layouts/application (Duration: {:.1}ms)", started.elapsed().as_secs_f64() * 1000.0));
-        Ok(Response::html(status, body))
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        if self.wants_json() {
+            self.log_lines.push(format!("  Rendered {template}.json.jinja (Duration: {ms:.1}ms)"));
+            Ok(Response::new(status, "application/json; charset=utf-8", body))
+        } else {
+            self.log_lines.push(format!("  Rendered {template}.html.jinja within layouts/application (Duration: {ms:.1}ms)"));
+            Ok(Response::html(status, body))
+        }
     }
 
     /// `render plain: "..."`

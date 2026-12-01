@@ -22,6 +22,8 @@ pub struct AppState {
     pub root: PathBuf,
     pub env: String,
     pub routes: Routes,
+    /// `config.api_only = true`: no sessions, cookies, CSRF or layouts.
+    pub api_only: bool,
     secret: Vec<u8>,
 }
 
@@ -37,11 +39,12 @@ pub struct Application {
     routes: Routes,
     migrations: Vec<Migration>,
     seeds: Option<fn() -> crate::Result<()>>,
+    api_only: bool,
 }
 
 impl Application {
     pub fn new(name: &str) -> Self {
-        Self { name: name.to_string(), routes: Routes::new(), migrations: vec![], seeds: None }
+        Self { name: name.to_string(), routes: Routes::new(), migrations: vec![], seeds: None, api_only: false }
     }
 
     /// `Rails.application.routes.draw do ... end`
@@ -52,6 +55,12 @@ impl Application {
 
     pub fn migrations(mut self, migrations: Vec<Migration>) -> Self {
         self.migrations = migrations;
+        self
+    }
+
+    /// `config.api_only = true`, set by `nails new --api`.
+    pub fn api_only(mut self) -> Self {
+        self.api_only = true;
         self
     }
 
@@ -112,7 +121,7 @@ impl Application {
 
     fn serve(self, root: PathBuf, env: String, bind: &str, port: &str) {
         let secret = secret_key_base(&root, &env);
-        let state = Arc::new(AppState { name: self.name.clone(), root, env: env.clone(), routes: self.routes, secret });
+        let state = Arc::new(AppState { name: self.name.clone(), root, env: env.clone(), routes: self.routes, api_only: self.api_only, secret });
         let addr: SocketAddr = format!("{bind}:{port}").parse().expect("valid bind address");
 
         println!("=> Booting Nails");
@@ -247,9 +256,31 @@ fn dispatch(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
 
     let mut params = Params::new();
     params.parse_urlencoded(request.query_string.as_bytes());
-    let is_form = request.header("content-type").is_some_and(|ct| ct.starts_with("application/x-www-form-urlencoded"));
-    if is_form {
+    let content_type = request.header("content-type").unwrap_or("").to_string();
+    let mut json_keys = vec![];
+    if content_type.starts_with("application/x-www-form-urlencoded") {
         params.parse_urlencoded(&body);
+    } else if content_type.starts_with("application/json") && !body.is_empty() {
+        match serde_json::from_slice::<serde_json::Value>(&body) {
+            Ok(serde_json::Value::Object(map)) => {
+                json_keys = map.keys().cloned().collect();
+                flatten_json("", &serde_json::Value::Object(map), &mut params);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                crate::log(format!("Error occurred while parsing request parameters: {e}"));
+                return Response::new(400, "application/json; charset=utf-8", r#"{"status":400,"error":"Bad Request"}"#);
+            }
+        }
+    }
+
+    // `/posts/1.json` routes like `/posts/1` with format json.
+    let (path, mut format) = match request.path.rsplit_once('.') {
+        Some((base, ext)) if !ext.contains('/') && !base.is_empty() => (base.to_string(), ext.to_string()),
+        _ => (request.path.clone(), "html".to_string()),
+    };
+    if format == "html" && (app.api_only || request.header("accept").is_some_and(|a| a.contains("application/json"))) {
+        format = "json".into();
     }
 
     // Rails' Rack::MethodOverride: <input name="_method" value="patch">
@@ -260,12 +291,17 @@ fn dispatch(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
         verb = m.to_uppercase();
     }
 
-    let Some((route, path_params)) = app.routes.recognize(&verb, &request.path) else {
+    let Some((route, path_params)) = app.routes.recognize(&verb, &path) else {
         let resp = if request.path == "/" && !app.routes.all().iter().any(|r| r.pattern == "/") {
             Response::html(200, welcome_page())
         } else {
             crate::log(format!("\nActionController::RoutingError (No route matches [{verb}] \"{}\"):", request.path));
-            routing_error(&app, &verb, &request.path)
+            if format == "json" {
+                let body = serde_json::json!({ "status": 404, "error": "Not Found", "exception": format!("No route matches [{verb}] \"{}\"", request.path) });
+                Response::new(404, "application/json; charset=utf-8", body.to_string())
+            } else {
+                routing_error(&app, &verb, &request.path)
+            }
         };
         crate::log(format!("Completed {} {} in {}ms", resp.status, status_text(resp.status), started.elapsed().as_millis()));
         return resp;
@@ -273,11 +309,35 @@ fn dispatch(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
     for (k, v) in path_params {
         params.insert(k, v);
     }
+    if format != "html" {
+        params.insert("format", format.clone());
+    }
+    // ParamsWrapper: a JSON body {"title": ...} also arrives as post[title].
+    let wrapper = cruet::to_singular(&route.controller);
+    if !json_keys.is_empty() && !json_keys.contains(&wrapper) {
+        let nested: Vec<(String, String)> = params
+            .iter()
+            .filter(|(k, _)| json_keys.iter().any(|j| k == j || k.starts_with(&format!("{j}["))))
+            .map(|(k, v)| {
+                let (head, tail) = k.split_once('[').map(|(h, t)| (h, format!("[{t}"))).unwrap_or((k, String::new()));
+                (format!("{wrapper}[{head}]{tail}"), v.to_string())
+            })
+            .collect();
+        for (k, v) in nested {
+            params.insert(k, v);
+        }
+    }
 
-    let mut session = Session::load(request.header("cookie"), &app.session_key(), &app.secret);
+    let mut session = if app.api_only { Session::default() } else { Session::load(request.header("cookie"), &app.session_key(), &app.secret) };
     let flash_now: BTreeMap<String, String> = session.remove("_flash").and_then(|f| serde_json::from_str(&f).ok()).unwrap_or_default();
 
-    let accepts = if request.header("accept").is_some_and(|a| a.contains("turbo-stream")) { "TURBO_STREAM" } else { "HTML" };
+    let accepts = if format == "json" {
+        "JSON"
+    } else if request.header("accept").is_some_and(|a| a.contains("turbo-stream")) {
+        "TURBO_STREAM"
+    } else {
+        "HTML"
+    };
     crate::log(format!("Processing by {}#{} as {accepts}", route.controller_class, route.action));
     if params.iter().any(|(k, _)| k != "authenticity_token" && k != "_method") {
         crate::log(format!("  Parameters: {}", params.inspect()));
@@ -292,12 +352,13 @@ fn dispatch(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
         controller_name: route.controller.clone(),
         controller_class: route.controller_class.clone(),
         action_name: route.action.clone(),
+        format,
         app: app.clone(),
         log_lines: vec![],
     };
 
     // protect_from_forgery with: :exception
-    let result = if !ctx.request.is_get() && !ctx.session.verify_csrf(ctx.params.get("authenticity_token").or(ctx.request.header("x-csrf-token"))) {
+    let result = if !app.api_only && !ctx.request.is_get() && !ctx.session.verify_csrf(ctx.params.get("authenticity_token").or(ctx.request.header("x-csrf-token"))) {
         Err(Error::InvalidAuthenticityToken)
     } else {
         (route.handler)(&mut ctx)
@@ -319,7 +380,7 @@ fn dispatch(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
         let json = serde_json::to_string(&ctx.flash_next).unwrap_or_default();
         ctx.session.insert("_flash", json);
     }
-    if ctx.session.changed() {
+    if !app.api_only && ctx.session.changed() {
         response.headers.push(("set-cookie".into(), ctx.session.to_cookie(&app.session_key(), &app.secret)));
     }
 
@@ -351,6 +412,17 @@ const PAGE_STYLE: &str = "body{font-family:system-ui,sans-serif;margin:0;color:#
 /// The development exception page, or `public/<status>.html` in production.
 fn error_response(app: &AppState, ctx: &Ctx, e: &Error) -> Response {
     let status = e.status();
+    // Rails renders exceptions as JSON for API apps and JSON requests.
+    if app.api_only || ctx.wants_json() {
+        let mut body = serde_json::json!({ "status": status, "error": status_text(status) });
+        if app.env == "development" {
+            body["exception"] = serde_json::Value::String(format!("#<{}: {e}>", e.class_name()));
+        }
+        if let Error::RecordInvalid(errors) = e {
+            body = serde_json::to_value(errors.as_json()).unwrap_or_default();
+        }
+        return Response::new(status, "application/json; charset=utf-8", body.to_string());
+    }
     if app.env != "development" {
         let page = std::fs::read_to_string(app.root.join(format!("public/{status}.html"))).unwrap_or_else(|_| format!("<h1>{status} {}</h1>", status_text(status)));
         return Response::html(status, page);
@@ -390,4 +462,25 @@ fn welcome_page() -> String {
         crate::VERSION,
         option_env!("CARGO_PKG_RUST_VERSION").filter(|s| !s.is_empty()).unwrap_or("stable")
     )
+}
+
+/// Flattens a JSON body into Rails-style keys: {"post": {"title": "x"}} -> post[title].
+fn flatten_json(prefix: &str, value: &serde_json::Value, params: &mut Params) {
+    use serde_json::Value as J;
+    match value {
+        J::Object(map) => {
+            for (k, v) in map {
+                let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}[{k}]") };
+                flatten_json(&key, v, params);
+            }
+        }
+        J::Array(items) => {
+            for (i, v) in items.iter().enumerate() {
+                flatten_json(&format!("{prefix}[{i}]"), v, params);
+            }
+        }
+        J::String(s) => params.insert(prefix, s.clone()),
+        J::Null => params.insert(prefix, ""),
+        other => params.insert(prefix, other.to_string()),
+    }
 }

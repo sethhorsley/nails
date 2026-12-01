@@ -179,6 +179,11 @@ fn add_route(root: &Path, line: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// API apps (`nails new --api`) call `.api_only()` in src/main.rs.
+fn is_api(root: &Path) -> bool {
+    std::fs::read_to_string(root.join("src/main.rs")).is_ok_and(|m| m.contains(".api_only()"))
+}
+
 fn model(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
     let n = Names::new(name);
     let fields = Field::parse(args)?;
@@ -211,11 +216,17 @@ fn scaffold(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
     add_route(root, &format!("    r.resources::<{}Controller>({:?});", n.plural_class, n.plural))?;
 
     println!("      \x1b[1;32minvoke\x1b[0m  scaffold_controller");
+    let api = is_api(root);
     let permit = fields.iter().map(|f| format!("{:?}", f.column())).collect::<Vec<_>>().join(", ");
     let controller_file = format!("{}_controller", n.plural);
-    create_file(root, &format!("app/controllers/{controller_file}.rs"), &n.fill(t::CONTROLLER).replace("__PERMIT__", &permit))?;
+    let template = if api { t::API_CONTROLLER } else { t::CONTROLLER };
+    create_file(root, &format!("app/controllers/{controller_file}.rs"), &n.fill(template).replace("__PERMIT__", &permit))?;
     append_line(root, "app/controllers/mod.rs", &format!("pub mod {controller_file};"))?;
     append_line(root, "app/controllers/mod.rs", &format!("pub use {controller_file}::{}Controller;", n.plural_class))?;
+
+    if api {
+        return Ok(());
+    }
 
     let attributes: String = fields
         .iter()
@@ -241,6 +252,10 @@ fn scaffold(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
     create_file(root, &format!("{views}/show.html.jinja"), &n.fill(t::SHOW))?;
     create_file(root, &format!("{views}/new.html.jinja"), &n.fill(t::NEW))?;
     create_file(root, &format!("{views}/_form.html.jinja"), &n.fill(t::FORM).replace("__FIELDS__", &form_fields))?;
+    let json_attributes: String = fields.iter().map(|f| format!("  {:?}: {{{{ {}.{} }}}},\n", f.column(), n.singular, f.column())).collect();
+    create_file(root, &format!("{views}/index.json.jinja"), &n.fill(t::INDEX_JSON))?;
+    create_file(root, &format!("{views}/show.json.jinja"), &n.fill(t::SHOW_JSON))?;
+    create_file(root, &format!("{views}/_{}.json.jinja", n.singular), &n.fill(t::PARTIAL_JSON).replace("__ATTRIBUTES__", &json_attributes))?;
     create_file(root, &format!("{views}/_{}.html.jinja", n.singular), &n.fill(t::PARTIAL).replace("__ATTRIBUTES__", &format!("{}\n", attributes.trim_end())))?;
     Ok(())
 }

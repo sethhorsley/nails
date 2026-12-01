@@ -31,6 +31,10 @@ controller and model code, no `.await`.
 | `root "posts#index"`                   | `r.root(PostsController::index)`                   |
 | `redirect_to @post, notice: "..."`     | `c.flash("notice", "..."); c.redirect_to(c.path_for("post", &post))` |
 | `render :new, status: :unprocessable_entity` | `c.render_status("new", 422, context! { post, errors })` |
+| `respond_to { \|format\| format.json { } }` | `c.respond_to(\|c\| html..., \|c\| json...)`         |
+| `index.json.jbuilder`                  | `index.json.jinja` (values auto JSON-encoded)      |
+| `render json: @post.errors, status: 422` | `c.render_json(422, &errors.as_json())`          |
+| `rails new --api`                      | `nails new --api` (no sessions, CSRF or views)     |
 | `app/views/posts/index.html.erb`       | `app/views/posts/index.html.jinja`                 |
 | `<%= yield %>` / `content_for :title`  | `{{ yield }}` / `{{ content_for("title", "...") }}` |
 | `link_to`, `button_to`, `form_with`    | same names, Jinja call syntax                      |
@@ -44,6 +48,6 @@ controller and model code, no `.await`.
 
 ## Not built yet
 
-`has_one`, `has_many :through`, eager loading (`includes`), JSON/jbuilder responses, Action Mailer, Active Job / Solid Queue, Action Cable,
+`has_one`, `has_many :through`, eager loading (`includes`), Action Mailer, Active Job / Solid Queue, Action Cable,
 Active Storage, encrypted credentials, the console, code reloading, Postgres/MySQL,
 system tests, and Kamal deploys. Session cookies are signed, not encrypted.

@@ -18,6 +18,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let name: String = dir.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
     let title = cruet::to_class_case(&name);
     let nails = framework_path();
+    let api = args.iter().any(|a| a == "--api");
 
     let fill = |s: &str| s.replace("__APP__", &name).replace("__TITLE__", &title).replace("__NAILS_PATH__", &nails.display().to_string()).replace("__VERSION__", crate::VERSION);
 
@@ -40,8 +41,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
         ("tmp/.keep", ""),
         ("log/.keep", ""),
     ];
+    // API apps skip the layout and front-end assets, like `rails new --api`.
+    let html_only = ["app/views/layouts/application.html.jinja", "public/assets/application.css", "public/assets/application.js"];
     for (rel, contents) in files {
-        create_file(&root, rel, &fill(contents))?;
+        if api && html_only.contains(rel) {
+            continue;
+        }
+        let contents = if api && *rel == "src/main.rs" { contents.replace("        .seeds(seeds::run)\n", "        .seeds(seeds::run)\n        .api_only()\n") } else { contents.to_string() };
+        create_file(&root, rel, &fill(&contents))?;
     }
     for (code, message) in [
         ("400", "The server cannot process the request due to a client error."),

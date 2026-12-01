@@ -11,7 +11,7 @@ use std::process::{Command, exit};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "Usage:
-  nails new APP_PATH                         Create a new Nails application
+  nails new APP_PATH [--api]                 Create a new Nails application
 
 Inside an application:
   nails generate GENERATOR [args] (g)        scaffold, model, controller, migration

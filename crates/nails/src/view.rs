@@ -85,20 +85,29 @@ fn arg_to_param(v: &Value) -> String {
 fn environment(ctx: &mut Ctx, state: Arc<Mutex<ViewState>>) -> Environment<'static> {
     let mut env = Environment::new();
     env.set_loader(minijinja::path_loader(ctx.app.root.join("app/views")));
-    env.set_auto_escape_callback(|_| AutoEscape::Html);
+    // JSON templates (the jbuilder equivalent) JSON-encode every `{{ value }}`.
+    env.set_auto_escape_callback(|name| if name.ends_with(".json.jinja") { AutoEscape::Json } else { AutoEscape::Html });
     env.set_keep_trailing_newline(true);
 
-    let token = ctx.csrf_token();
+    let token = if ctx.app.api_only { String::new() } else { ctx.csrf_token() };
+    let host = format!("http://{}", ctx.request.header("host").unwrap_or("localhost"));
     let app = ctx.app.clone();
 
-    // Route helpers: posts_path(), post_path(post), edit_post_path(post) ...
+    // Route helpers: posts_path(), post_path(post), post_url(post, format="json") ...
     for name in app.routes.names().map(str::to_string).collect::<Vec<_>>() {
-        let app = app.clone();
-        let route = name.clone();
-        env.add_function(format!("{name}_path"), move |args: Rest<Value>| -> String {
-            let args: Vec<String> = args.iter().map(arg_to_param).collect();
-            app.routes.path(&route, &args).unwrap_or_default()
-        });
+        for (suffix, prefix) in [("path", String::new()), ("url", host.clone())] {
+            let app = app.clone();
+            let route = name.clone();
+            env.add_function(format!("{name}_{suffix}"), move |args: Rest<Value>, kwargs: Kwargs| -> std::result::Result<String, TemplateError> {
+                let format: Option<String> = kwargs.get("format")?;
+                let args: Vec<String> = args.iter().map(arg_to_param).collect();
+                let path = app.routes.path(&route, &args).unwrap_or_default();
+                Ok(match format {
+                    Some(f) => format!("{prefix}{path}.{f}"),
+                    None => format!("{prefix}{path}"),
+                })
+            });
+        }
     }
 
     env.add_function("link_to", |text: Value, url: String, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
@@ -294,9 +303,10 @@ pub(crate) fn render_page(ctx: &mut Ctx, template: &str, locals: Value) -> Resul
         }
     }
 
-    let body = env.get_template(&format!("{template}.{EXTENSION}"))?.render(&vars)?;
+    let format = ctx.format.clone();
+    let body = env.get_template(&format!("{template}.{format}.jinja"))?.render(&vars)?;
     let layout = format!("layouts/application.{EXTENSION}");
-    if ctx.app.root.join("app/views").join(&layout).exists() {
+    if format == "html" && ctx.app.root.join("app/views").join(&layout).exists() {
         vars.insert("yield".into(), safe(body));
         Ok((env.get_template(&layout)?.render(&vars)?, vec![]))
     } else {
