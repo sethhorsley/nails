@@ -16,7 +16,8 @@ pub enum Error {
     InvalidAuthenticityToken,
     /// `AbstractController::ActionNotFound` -> 404
     ActionNotFound(String),
-    Database(rusqlite::Error),
+    /// A database error (`ActiveRecord::StatementInvalid`), as the driver reported it.
+    Database(String),
     Template(minijinja::Error),
     Other(String),
 }
@@ -63,12 +64,6 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
-
-impl From<rusqlite::Error> for Error {
-    fn from(e: rusqlite::Error) -> Self {
-        Error::Database(e)
-    }
-}
 
 impl From<minijinja::Error> for Error {
     fn from(e: minijinja::Error) -> Self {

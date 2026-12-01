@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use nails::prelude::*;
+use nails::db::ToValue;
 use nails::{Jobs, record::with_connection};
 use serde::{Deserialize, Serialize};
 
@@ -36,9 +37,8 @@ impl Job for FlakyJob {
 
 fn job_state(id: i64) -> (i64, bool, bool) {
     with_connection(|c| {
-        Ok(c.query_row("SELECT attempts, finished_at IS NOT NULL, failed_at IS NOT NULL FROM nails_jobs WHERE id = ?", [id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?)
+        let rows = c.query("SELECT attempts, finished_at IS NOT NULL, failed_at IS NOT NULL FROM nails_jobs WHERE id = ?", &[id.to_value()])?;
+        Ok((rows[0].get_index(0)?, rows[0].get_index(1)?, rows[0].get_index(2)?))
     })
     .unwrap()
 }
@@ -72,7 +72,7 @@ fn job_queue() {
     let flaky = FlakyJob.perform_later().unwrap();
     assert_eq!(nails::jobs::work_off().unwrap(), 1);
     assert_eq!(job_state(flaky), (1, false, false), "rescheduled, not failed");
-    with_connection(|c| Ok(c.execute("UPDATE nails_jobs SET scheduled_at = '2000-01-01 00:00:00' WHERE id = ?", [flaky])?)).unwrap();
+    with_connection(|c| c.execute("UPDATE nails_jobs SET scheduled_at = '2000-01-01 00:00:00' WHERE id = ?", &[flaky.to_value()])).unwrap();
     assert_eq!(nails::jobs::work_off().unwrap(), 1);
     assert_eq!(job_state(flaky), (2, false, true));
 

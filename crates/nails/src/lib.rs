@@ -13,6 +13,7 @@ pub mod app;
 pub mod assoc;
 pub mod controller;
 pub mod cookies;
+pub mod db;
 pub mod credentials;
 pub mod error;
 pub mod jobs;
@@ -99,7 +100,6 @@ pub mod prelude {
 
 #[doc(hidden)]
 pub mod __private {
-    pub use rusqlite;
     pub use serde_json;
     pub use serde;
 }

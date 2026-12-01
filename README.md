@@ -32,6 +32,7 @@ controller and model code, no `.await`.
 | `post.comments << comment`, `post.comment_ids` | `post.add_comment(&mut comment)?`, `post.comment_ids()?` |
 | `post.tags << tag`, `post.tags.delete(tag)` | `post.add_tag(&mut tag)?`, `post.remove_tag(&tag)?` (join records only) |
 | `post.tag_ids = [1, 2]`                | `post.set_tag_ids(&[1, 2])?` (in a transaction)    |
+| `ActiveRecord::Base.connection.select_all(sql)` | `with_connection(\|c\| c.query(sql, &[id.to_value()]))` (`nails::db`) |
 | `Post.where(...).ids`, `delete_all`, `destroy_all` | same names on `Relation`               |
 | `Post.includes(:comments, :user)`      | `Post::query().includes(Post::COMMENTS).includes(Post::USER).load_included()?` |
 | `post.comments` (preloaded)            | `post.many(Post::COMMENTS)`; `{{ post.comments }}` in templates |

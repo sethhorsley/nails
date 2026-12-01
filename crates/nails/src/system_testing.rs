@@ -56,16 +56,13 @@ fn server(application: fn() -> Application) -> &'static Server {
 /// Empties every table and loads `test/fixtures` again.
 fn reset_database(app: &AppState) {
     with_connection(|c| {
-        let tables: Vec<String> = {
-            let mut stmt = c.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'schema_migrations'")?;
-            stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
-        };
-        let mut sql = String::from("PRAGMA foreign_keys = OFF;");
-        for table in tables {
-            sql.push_str(&format!("DELETE FROM \"{table}\";"));
-        }
-        sql.push_str("PRAGMA foreign_keys = ON;");
-        Ok(c.execute_batch(&sql)?)
+        let tables: Vec<String> = c.tables()?.into_iter().filter(|t| t != "schema_migrations").collect();
+        c.without_foreign_keys(|| {
+            for table in &tables {
+                c.execute(&format!("DELETE FROM \"{table}\""), &[])?;
+            }
+            Ok(())
+        })
     })
     .and_then(|_| crate::testing::load_fixtures(&app.root.join("test/fixtures")))
     .expect("reset the system test database");

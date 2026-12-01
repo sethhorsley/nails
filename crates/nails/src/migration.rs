@@ -4,6 +4,7 @@
 use std::time::Instant;
 
 use crate::error::{Error, Result};
+use crate::db::ToValue;
 use crate::record::with_connection;
 
 /// One entry in `db/migrate/mod.rs`.
@@ -286,11 +287,7 @@ fn ensure_schema_migrations() -> Result<()> {
 
 pub fn applied_versions() -> Result<Vec<String>> {
     ensure_schema_migrations()?;
-    with_connection(|c| {
-        let mut stmt = c.prepare("SELECT version FROM schema_migrations ORDER BY version")?;
-        let rows = stmt.query_map([], |r| r.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
-    })
+    with_connection(|c| c.query("SELECT version FROM schema_migrations ORDER BY version", &[])?.iter().map(|r| r.get_index(0)).collect())
 }
 
 fn banner(text: String) {
@@ -319,15 +316,15 @@ fn run(migration: &Migration, direction_up: bool) -> Result<()> {
             crate::log(format!("-- {}", op.describe()));
             let t = Instant::now();
             for sql in op.up_sql() {
-                with_connection(|c| Ok(c.execute_batch(&sql)?))?;
+                with_connection(|c| c.execute_batch(&sql))?;
             }
             crate::log(format!("   -> {:.4}s", t.elapsed().as_secs_f64()));
         }
         with_connection(|c| {
             if direction_up {
-                c.execute("INSERT INTO schema_migrations (version) VALUES (?)", [migration.version])?;
+                c.execute("INSERT INTO schema_migrations (version) VALUES (?)", &[migration.version.to_value()])?;
             } else {
-                c.execute("DELETE FROM schema_migrations WHERE version = ?", [migration.version])?;
+                c.execute("DELETE FROM schema_migrations WHERE version = ?", &[migration.version.to_value()])?;
             }
             Ok(())
         })
@@ -377,9 +374,8 @@ pub fn status(migrations: &[Migration]) -> Result<()> {
 /// Writes `db/schema.sql`, the Nails equivalent of `db/schema.rb`.
 pub fn dump_schema(path: &std::path::Path) -> Result<()> {
     let (tables, version) = with_connection(|c| {
-        let mut stmt = c.prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, name")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let version: Option<String> = c.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0)).unwrap_or(None);
+        let rows = c.schema_statements()?;
+        let version: Option<String> = c.query_row("SELECT MAX(version) FROM schema_migrations", &[]).unwrap_or(None);
         Ok((rows, version))
     })?;
     let mut out = String::from(

@@ -405,11 +405,11 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             fn id(&self) -> i64 { self.id }
             fn set_id(&mut self, id: i64) { self.id = id; }
 
-            fn from_row(row: &::nails::__private::rusqlite::Row<'_>) -> ::nails::__private::rusqlite::Result<Self> {
+            fn from_row(row: &::nails::db::Row) -> ::nails::Result<Self> {
                 Ok(Self { #( #all: row.get(#all_names)?, )* })
             }
 
-            fn values(&self) -> Vec<::nails::__private::rusqlite::types::Value> {
+            fn values(&self) -> Vec<::nails::db::Value> {
                 vec![ #( ::nails::record::to_value(&self.#columns) ),* ]
             }
 

@@ -15,6 +15,7 @@ use serde::de::DeserializeOwned;
 
 use crate::DateTime;
 use crate::error::{Error, Result};
+use crate::db::ToValue;
 use crate::record::with_connection;
 
 /// A background job. Its fields are the job's arguments and are stored as
@@ -170,12 +171,11 @@ fn enqueue<J: Job>(job: &J, at: DateTime) -> Result<i64> {
     ensure_table()?;
     let args = arguments(job)?;
     let now = crate::now();
-    let id = with_connection(|c| {
-        Ok(c.query_row(
+    let id: i64 = with_connection(|c| {
+        c.query_row(
             "INSERT INTO nails_jobs (queue, class_name, arguments, scheduled_at, created_at) VALUES (?, ?, ?, ?, ?) RETURNING id",
-            rusqlite::params![J::queue(), job_name::<J>(), args, at, now],
-            |r| r.get(0),
-        )?)
+            &[J::queue().to_value(), job_name::<J>().to_value(), args.to_value(), at.to_value(), now.to_value()],
+        )
     })?;
     let when = if at > now { format!(" at {}", at.format("%Y-%m-%d %H:%M:%S UTC")) } else { String::new() };
     crate::log(format!("[ActiveJob] Enqueued {} (Job ID: {id}) to NailsQueue({}){when} with arguments: {}", job_name::<J>(), J::queue(), preview(&args)));
@@ -197,16 +197,23 @@ fn claim_next() -> Result<Option<Claimed>> {
     ensure_table()?;
     let now = crate::now();
     with_connection(|c| {
-        let mut stmt = c.prepare_cached(
-            "UPDATE nails_jobs SET claimed_at = ?1, attempts = attempts + 1
+        let rows = c.query(
+            "UPDATE nails_jobs SET claimed_at = ?, attempts = attempts + 1
              WHERE id = (SELECT id FROM nails_jobs
-                         WHERE finished_at IS NULL AND failed_at IS NULL AND claimed_at IS NULL AND scheduled_at <= ?1
+                         WHERE finished_at IS NULL AND failed_at IS NULL AND claimed_at IS NULL AND scheduled_at <= ?
                          ORDER BY scheduled_at, id LIMIT 1)
              RETURNING id, class_name, arguments, attempts, queue, created_at",
+            &[now.to_value(), now.to_value()],
         )?;
-        let mut rows = stmt.query([now])?;
-        Ok(match rows.next()? {
-            Some(r) => Some(Claimed { id: r.get(0)?, class_name: r.get(1)?, arguments: r.get(2)?, attempts: r.get(3)?, queue: r.get(4)?, created_at: r.get(5)? }),
+        Ok(match rows.first() {
+            Some(r) => Some(Claimed {
+                id: r.get("id")?,
+                class_name: r.get("class_name")?,
+                arguments: r.get("arguments")?,
+                attempts: r.get("attempts")?,
+                queue: r.get("queue")?,
+                created_at: r.get("created_at")?,
+            }),
             None => None,
         })
     })
@@ -238,7 +245,7 @@ fn execute(job: Claimed) -> Result<()> {
     let now = crate::now();
     match outcome {
         Ok(()) => {
-            with_connection(|c| Ok(c.execute("UPDATE nails_jobs SET finished_at = ? WHERE id = ?", rusqlite::params![now, job.id])?))?;
+            with_connection(|c| c.execute("UPDATE nails_jobs SET finished_at = ? WHERE id = ?", &[now.to_value(), job.id.to_value()]))?;
             crate::log(format!("{tag} Performed {name} (Job ID: {}) from NailsQueue({}) in {:.1}ms", job.id, job.queue, ms(started)));
         }
         Err(e) if job.attempts < max_attempts => {
@@ -246,12 +253,12 @@ fn execute(job: Claimed) -> Result<()> {
             let wait = (job.attempts as i64).pow(4) + 2;
             let at = now + TimeDelta::seconds(wait);
             with_connection(|c| {
-                Ok(c.execute("UPDATE nails_jobs SET claimed_at = NULL, scheduled_at = ?, last_error = ? WHERE id = ?", rusqlite::params![at, e.to_string(), job.id])?)
+                c.execute("UPDATE nails_jobs SET claimed_at = NULL, scheduled_at = ?, last_error = ? WHERE id = ?", &[at.to_value(), e.to_string().to_value(), job.id.to_value()])
             })?;
             crate::log(format!("{tag} Retrying {name} (Job ID: {}) after {} attempts in {wait} seconds, due to a {} ({e}).", job.id, job.attempts, e.class_name()));
         }
         Err(e) => {
-            with_connection(|c| Ok(c.execute("UPDATE nails_jobs SET failed_at = ?, last_error = ? WHERE id = ?", rusqlite::params![now, e.to_string(), job.id])?))?;
+            with_connection(|c| c.execute("UPDATE nails_jobs SET failed_at = ?, last_error = ? WHERE id = ?", &[now.to_value(), e.to_string().to_value(), job.id.to_value()]))?;
             crate::log(format!("{tag} Error performing {name} (Job ID: {}) from NailsQueue({}) in {:.1}ms: {} ({e})", job.id, job.queue, ms(started), e.class_name()));
         }
     }
@@ -296,13 +303,15 @@ pub(crate) fn spawn_worker() {
 pub fn status() -> Result<()> {
     ensure_table()?;
     let counts: Vec<(String, i64)> = with_connection(|c| {
-        let mut stmt = c.prepare(
+        c.query(
             "SELECT CASE WHEN finished_at IS NOT NULL THEN 'finished' WHEN failed_at IS NOT NULL THEN 'failed'
                          WHEN claimed_at IS NOT NULL THEN 'claimed' ELSE 'pending' END AS state, COUNT(*)
              FROM nails_jobs GROUP BY state ORDER BY state",
-        )?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            &[],
+        )?
+        .iter()
+        .map(|r| Ok((r.get_index(0)?, r.get_index(1)?)))
+        .collect::<Result<Vec<_>>>()
     })?;
     if counts.is_empty() {
         println!("No jobs.");

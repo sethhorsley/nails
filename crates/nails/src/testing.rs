@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use rusqlite::types::Value;
+use crate::db::{Connection, Value};
 
 use crate::app::{AppState, Application};
 use crate::controller::{Request, Response};
@@ -30,7 +30,7 @@ pub struct TestTransaction {
 
 impl TestTransaction {
     fn begin() -> Self {
-        with_connection(|c| Ok(c.execute_batch("SAVEPOINT nails_test")?)).expect("begin test transaction");
+        with_connection(|c| c.execute_batch("SAVEPOINT nails_test")).expect("begin test transaction");
         Self { open: true }
     }
 }
@@ -38,7 +38,7 @@ impl TestTransaction {
 impl Drop for TestTransaction {
     fn drop(&mut self) {
         if self.open {
-            let _ = with_connection(|c| Ok(c.execute_batch("ROLLBACK TO SAVEPOINT nails_test; RELEASE SAVEPOINT nails_test")?));
+            let _ = with_connection(|c| c.execute_batch("ROLLBACK TO SAVEPOINT nails_test; RELEASE SAVEPOINT nails_test"));
             crate::mailer::clear_deliveries();
         }
     }
@@ -76,7 +76,7 @@ fn yaml_to_value(v: &serde_yaml::Value) -> Value {
     use serde_yaml::Value as Y;
     match v {
         Y::Null => Value::Null,
-        Y::Bool(b) => Value::Integer(*b as i64),
+        Y::Bool(b) => Value::Bool(*b),
         Y::Number(n) => n.as_i64().map(Value::Integer).unwrap_or_else(|| Value::Real(n.as_f64().unwrap_or_default())),
         Y::String(s) => Value::Text(s.clone()),
         other => Value::Text(serde_yaml::to_string(other).unwrap_or_default().trim().to_string()),
@@ -88,57 +88,61 @@ fn yaml_to_value(v: &serde_yaml::Value) -> Value {
 pub fn load_fixtures(dir: &Path) -> Result<()> {
     let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "yml")).collect();
     files.sort();
-    with_connection(|c| Ok(c.execute_batch("PRAGMA foreign_keys = OFF")?))?;
+    with_connection(|c| {
+        c.without_foreign_keys(|| {
+            for file in &files {
+                load_fixture_file(c, file)?;
+            }
+            Ok(())
+        })
+    })
+}
+
+fn load_fixture_file(c: &Connection, file: &Path) -> Result<()> {
     let now = crate::record::to_value(&crate::now());
-    for file in files {
-        let table = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let source = std::fs::read_to_string(&file)?;
-        let doc: BTreeMap<String, Option<BTreeMap<String, serde_yaml::Value>>> =
-            serde_yaml::from_str(&source).map_err(|e| Error::Other(format!("{}: {e}", file.display())))?;
-        let columns: Vec<String> = with_connection(|c| {
-            let mut stmt = c.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })?;
-        if columns.is_empty() {
-            return Err(Error::Other(format!("fixture {} has no table named {table}", file.display())));
-        }
-        for (label, attrs) in doc {
-            let mut row: BTreeMap<String, Value> = BTreeMap::new();
-            row.insert("id".into(), Value::Integer(fixture_id(&label)));
-            for (key, value) in attrs.unwrap_or_default() {
-                if columns.contains(&key) {
-                    row.insert(key, yaml_to_value(&value));
-                } else if columns.contains(&format!("{key}_id")) {
-                    // `post: one` refers to the posts fixture labelled one;
-                    // `commentable: one (Post)` also sets commentable_type.
-                    let reference = value.as_str().unwrap_or_default();
-                    let typed = reference.strip_suffix(')').and_then(|r| r.split_once(" ("));
-                    let label = typed.map(|(label, _)| label).unwrap_or(reference);
-                    if let Some((_, type_name)) = typed {
-                        if !columns.contains(&format!("{key}_type")) {
-                            return Err(Error::Other(format!("fixture {table}({label}): table has no column {key}_type")));
-                        }
-                        row.insert(format!("{key}_type"), Value::Text(type_name.to_string()));
-                    }
-                    let id = if value.is_string() { Value::Integer(fixture_id(label)) } else { Value::Null };
-                    row.insert(format!("{key}_id"), id);
-                } else {
-                    return Err(Error::Other(format!("fixture {table}({label}): table has no column {key}")));
-                }
-            }
-            for stamp in ["created_at", "updated_at"] {
-                if columns.iter().any(|c| c == stamp) {
-                    row.entry(stamp.into()).or_insert_with(|| now.clone());
-                }
-            }
-            let names = row.keys().map(|k| format!("\"{k}\"")).collect::<Vec<_>>().join(", ");
-            let marks = vec!["?"; row.len()].join(", ");
-            let sql = format!("INSERT INTO \"{table}\" ({names}) VALUES ({marks})");
-            with_connection(|c| Ok(c.execute(&sql, rusqlite::params_from_iter(row.values()))?))?;
-        }
+    let table = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let source = std::fs::read_to_string(file)?;
+    let doc: BTreeMap<String, Option<BTreeMap<String, serde_yaml::Value>>> =
+        serde_yaml::from_str(&source).map_err(|e| Error::Other(format!("{}: {e}", file.display())))?;
+    let columns = c.columns(&table)?;
+    if columns.is_empty() {
+        return Err(Error::Other(format!("fixture {} has no table named {table}", file.display())));
     }
-    with_connection(|c| Ok(c.execute_batch("PRAGMA foreign_keys = ON")?))
+    for (label, attrs) in doc {
+        let mut row: BTreeMap<String, Value> = BTreeMap::new();
+        row.insert("id".into(), Value::Integer(fixture_id(&label)));
+        for (key, value) in attrs.unwrap_or_default() {
+            if columns.contains(&key) {
+                row.insert(key, yaml_to_value(&value));
+            } else if columns.contains(&format!("{key}_id")) {
+                // `post: one` refers to the posts fixture labelled one;
+                // `commentable: one (Post)` also sets commentable_type.
+                let reference = value.as_str().unwrap_or_default();
+                let typed = reference.strip_suffix(')').and_then(|r| r.split_once(" ("));
+                let label = typed.map(|(label, _)| label).unwrap_or(reference);
+                if let Some((_, type_name)) = typed {
+                    if !columns.contains(&format!("{key}_type")) {
+                        return Err(Error::Other(format!("fixture {table}({label}): table has no column {key}_type")));
+                    }
+                    row.insert(format!("{key}_type"), Value::Text(type_name.to_string()));
+                }
+                let id = if value.is_string() { Value::Integer(fixture_id(label)) } else { Value::Null };
+                row.insert(format!("{key}_id"), id);
+            } else {
+                return Err(Error::Other(format!("fixture {table}({label}): table has no column {key}")));
+            }
+        }
+        for stamp in ["created_at", "updated_at"] {
+            if columns.iter().any(|c| c == stamp) {
+                row.entry(stamp.into()).or_insert_with(|| now.clone());
+            }
+        }
+        let names = row.keys().map(|k| format!("\"{k}\"")).collect::<Vec<_>>().join(", ");
+        let marks = vec!["?"; row.len()].join(", ");
+        let sql = format!("INSERT INTO \"{table}\" ({names}) VALUES ({marks})");
+        c.execute(&sql, &row.into_values().collect::<Vec<_>>())?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -174,11 +178,10 @@ pub fn assert_queries_count<T>(n: usize, block: impl FnOnce() -> T) -> T {
 /// Jobs waiting in the queue right now.
 pub fn enqueued_jobs() -> i64 {
     with_connection(|c| {
-        let exists: bool = c.query_row("SELECT COUNT(*) > 0 FROM sqlite_master WHERE name = 'nails_jobs'", [], |r| r.get(0))?;
-        if !exists {
+        if !c.table_exists("nails_jobs")? {
             return Ok(0);
         }
-        Ok(c.query_row("SELECT COUNT(*) FROM nails_jobs WHERE finished_at IS NULL AND failed_at IS NULL", [], |r| r.get(0))?)
+        c.query_row("SELECT COUNT(*) FROM nails_jobs WHERE finished_at IS NULL AND failed_at IS NULL", &[])
     })
     .unwrap_or(0)
 }

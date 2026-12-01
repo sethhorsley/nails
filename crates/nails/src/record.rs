@@ -1,4 +1,4 @@
-//! ActiveRecord: a global SQLite connection, the `Model` trait that
+//! ActiveRecord: a connection per thread, the `Model` trait that
 //! `#[derive(Model)]` implements, a chainable `Relation` query builder, and
 //! ActiveModel-style validation errors.
 
@@ -10,13 +10,12 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use rusqlite::types::{ToSqlOutput, Value, ValueRef};
-use rusqlite::{Connection, Row, ToSql};
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 
 use crate::DateTime;
 use crate::assoc::{Loaded, Preload};
+use crate::db::{Connection, Row, ToValue, Value};
 use crate::error::{Error, Result};
 use crate::params::Params;
 
@@ -52,17 +51,16 @@ pub fn polymorphic_record_exists(type_name: &str, id: i64) -> bool {
     }
     let table = cruet::to_plural(&cruet::to_snake_case(type_name));
     with_connection(|c| {
-        let known: bool = c.query_row("SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?", [&table], |r| r.get(0))?;
-        if !known {
+        if !c.table_exists(&table)? {
             return Ok(false);
         }
-        Ok(c.query_row(&format!("SELECT COUNT(*) > 0 FROM \"{table}\" WHERE \"id\" = ?"), [id], |r| r.get(0))?)
+        c.query_row(&format!("SELECT COUNT(*) > 0 FROM \"{table}\" WHERE \"id\" = ?"), &[id.to_value()])
     })
     .unwrap_or(false)
 }
 
 /// Runs `f` with this thread's connection, opening it on first use. Each
-/// worker thread keeps its own SQLite connection, so there is no pool to manage.
+/// worker thread keeps its own connection, so there is no pool to manage.
 pub fn with_connection<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
     let (conn, fresh) = CONNECTION.with(|cell| -> Result<(Rc<Connection>, bool)> {
         let mut slot = cell.borrow_mut();
@@ -70,16 +68,7 @@ pub fn with_connection<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Result<T>
             return Ok((conn.clone(), false));
         }
         let path = DATABASE.get().ok_or_else(|| Error::Other("No database connection established".into()))?;
-        let conn = if path.as_os_str() == ":memory:" {
-            let conn = Connection::open_in_memory()?;
-            conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-            conn
-        } else {
-            let conn = Connection::open(path)?;
-            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
-            conn
-        };
-        let conn = Rc::new(conn);
+        let conn = Rc::new(Connection::open_sqlite(path)?);
         *slot = Some(conn.clone());
         Ok((conn, true))
     })?;
@@ -110,7 +99,7 @@ pub fn transaction<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     let depth = TRANSACTION_DEPTH.with(|d| d.replace(d.get() + 1));
     let name = format!("nails_{depth}");
     let started = Instant::now();
-    let outcome = with_connection(|c| Ok(c.execute_batch(&format!("SAVEPOINT {name}"))?)).and_then(|_| {
+    let outcome = with_connection(|c| c.execute_batch(&format!("SAVEPOINT {name}"))).and_then(|_| {
         if depth == 0 {
             log_sql("TRANSACTION", "BEGIN", &[], started);
         }
@@ -120,7 +109,7 @@ pub fn transaction<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
             Err(_) => format!("ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"),
         };
         let started = Instant::now();
-        with_connection(|c| Ok(c.execute_batch(&sql)?))?;
+        with_connection(|c| c.execute_batch(&sql))?;
         if depth == 0 {
             log_sql("TRANSACTION", if result.is_ok() { "COMMIT" } else { "ROLLBACK" }, &[], started);
         }
@@ -130,19 +119,9 @@ pub fn transaction<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     outcome
 }
 
-/// Converts anything rusqlite can bind into an owned SQLite value.
-pub fn to_value<T: ToSql + ?Sized>(v: &T) -> Value {
-    match v.to_sql() {
-        Ok(ToSqlOutput::Borrowed(r)) => match r {
-            ValueRef::Null => Value::Null,
-            ValueRef::Integer(i) => Value::Integer(i),
-            ValueRef::Real(f) => Value::Real(f),
-            ValueRef::Text(t) => Value::Text(String::from_utf8_lossy(t).into_owned()),
-            ValueRef::Blob(b) => Value::Blob(b.to_vec()),
-        },
-        Ok(ToSqlOutput::Owned(v)) => v,
-        _ => Value::Null,
-    }
+/// Converts a field or parameter into a SQL [`Value`].
+pub fn to_value<T: ToValue + ?Sized>(v: &T) -> Value {
+    v.to_value()
 }
 
 thread_local! {
@@ -184,6 +163,9 @@ fn show_value(v: &Value) -> String {
         Value::Text(s) if s.len() > 50 => format!("{:?}", format!("{}...", &s[..s.floor_char_boundary(50)])),
         Value::Text(s) => format!("{s:?}"),
         Value::Blob(b) => format!("<{} bytes of binary data>", b.len()),
+        Value::Bool(b) => b.to_string(),
+        Value::DateTime(t) => format!("{:?}", crate::db::format_datetime(t)),
+        Value::Date(d) => format!("{:?}", d.format("%F").to_string()),
     }
 }
 
@@ -259,7 +241,7 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
 
     fn id(&self) -> i64;
     fn set_id(&mut self, id: i64);
-    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self>;
+    fn from_row(row: &Row) -> Result<Self>;
     /// Values for `COLUMNS`, in the same order.
     fn values(&self) -> Vec<Value>;
     /// Type-casts and assigns one attribute; returns false for unknown names.
@@ -286,12 +268,12 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
     }
 
     /// `Post.where("title LIKE ?", "%rust%")`
-    fn where_(condition: &str, binds: &[&dyn ToSql]) -> Relation<Self> {
+    fn where_(condition: &str, binds: &[&dyn ToValue]) -> Relation<Self> {
         Self::query().where_(condition, binds)
     }
 
     /// `Post.where(title: "Hello")`
-    fn where_eq(column: &str, value: impl ToSql) -> Relation<Self> {
+    fn where_eq(column: &str, value: impl ToValue) -> Relation<Self> {
         Self::query().where_eq(column, value)
     }
 
@@ -312,7 +294,7 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
     }
 
     /// `Post.find_by(title: "Hello")`
-    fn find_by(column: &str, value: impl ToSql) -> Result<Option<Self>> {
+    fn find_by(column: &str, value: impl ToValue) -> Result<Option<Self>> {
         Self::query().where_eq(column, value).limit(1).first()
     }
 
@@ -406,7 +388,7 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
         if creating {
             let placeholders = vec!["?"; cols.len()].join(", ");
             let sql = format!("INSERT INTO \"{}\" ({}) VALUES ({placeholders}) RETURNING \"id\"", Self::TABLE, cols.join(", "));
-            let id: i64 = with_connection(|c| Ok(c.query_row(&sql, rusqlite::params_from_iter(values.iter()), |r| r.get(0))?))?;
+            let id: i64 = with_connection(|c| c.query_row(&sql, &values))?;
             log_sql(&format!("{} Create", Self::MODEL_NAME), &sql, &binds, started);
             self.set_id(id);
         } else {
@@ -414,7 +396,7 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
             let sql = format!("UPDATE \"{}\" SET {sets} WHERE \"{}\".\"id\" = ?", Self::TABLE, Self::TABLE);
             let mut all = values;
             all.push(Value::Integer(self.id()));
-            with_connection(|c| Ok(c.execute(&sql, rusqlite::params_from_iter(all.iter()))?))?;
+            with_connection(|c| c.execute(&sql, &all))?;
             let mut binds = binds;
             binds.push(("id".into(), Value::Integer(self.id())));
             log_sql(&format!("{} Update", Self::MODEL_NAME), &sql, &binds, started);
@@ -442,7 +424,7 @@ pub trait Model: Sized + Default + Clone + Serialize + Validations + Callbacks {
     fn delete(&self) -> Result<()> {
         let sql = format!("DELETE FROM \"{}\" WHERE \"{}\".\"id\" = ?", Self::TABLE, Self::TABLE);
         let started = Instant::now();
-        with_connection(|c| Ok(c.execute(&sql, [self.id()])?))?;
+        with_connection(|c| c.execute(&sql, &[Value::Integer(self.id())]))?;
         log_sql(&format!("{} Destroy", Self::MODEL_NAME), &sql, &[("id".into(), Value::Integer(self.id()))], started);
         Ok(())
     }
@@ -475,15 +457,15 @@ impl<M: Model> Relation<M> {
         Self { wheres: vec![], binds: vec![], order: None, limit: None, offset: None, scope: vec![], joins: vec![], includes: vec![], _model: PhantomData }
     }
 
-    pub fn where_(mut self, condition: &str, binds: &[&dyn ToSql]) -> Self {
+    pub fn where_(mut self, condition: &str, binds: &[&dyn ToValue]) -> Self {
         self.wheres.push(format!("({condition})"));
-        self.binds.extend(binds.iter().map(|b| ("?".to_string(), to_value(*b))));
+        self.binds.extend(binds.iter().map(|b| ("?".to_string(), b.to_value())));
         self
     }
 
-    pub fn where_eq(mut self, column: &str, value: impl ToSql) -> Self {
+    pub fn where_eq(mut self, column: &str, value: impl ToValue) -> Self {
         self.wheres.push(format!("\"{}\".\"{column}\" = ?", M::TABLE));
-        self.binds.push((column.to_string(), to_value(&value)));
+        self.binds.push((column.to_string(), value.to_value()));
         self
     }
 
@@ -602,11 +584,7 @@ impl<M: Model> Relation<M> {
         let sql = self.to_sql();
         let started = Instant::now();
         let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
-        let rows = with_connection(|c| {
-            let mut stmt = c.prepare_cached(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| M::from_row(r))?;
-            Ok(rows.collect::<rusqlite::Result<Vec<M>>>()?)
-        })?;
+        let rows = with_connection(|c| c.query(&sql, &values)?.iter().map(M::from_row).collect::<Result<Vec<M>>>())?;
         log_sql(&format!("{} Load", M::MODEL_NAME), &sql, &self.binds, started);
         Ok(rows)
     }
@@ -617,11 +595,7 @@ impl<M: Model> Relation<M> {
         let sql = self.select_sql(&format!("\"{}\".*, {owner_expr} AS \"__nails_owner\"", M::TABLE));
         let started = Instant::now();
         let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
-        let rows = with_connection(|c| {
-            let mut stmt = c.prepare_cached(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| Ok((r.get("__nails_owner")?, M::from_row(r)?)))?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })?;
+        let rows = with_connection(|c| c.query(&sql, &values)?.iter().map(|r| Ok((r.get("__nails_owner")?, M::from_row(r)?))).collect::<Result<Vec<_>>>())?;
         log_sql(&format!("{} Load", M::MODEL_NAME), &sql, &self.binds, started);
         Ok(rows)
     }
@@ -631,11 +605,7 @@ impl<M: Model> Relation<M> {
         let sql = self.select_sql(&format!("\"{}\".\"id\"", M::TABLE));
         let started = Instant::now();
         let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
-        let ids = with_connection(|c| {
-            let mut stmt = c.prepare_cached(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| r.get(0))?;
-            Ok(rows.collect::<rusqlite::Result<Vec<i64>>>()?)
-        })?;
+        let ids = with_connection(|c| c.query(&sql, &values)?.iter().map(|r| r.get_index(0)).collect::<Result<Vec<i64>>>())?;
         log_sql(&format!("{} Ids", M::MODEL_NAME), &sql, &self.binds, started);
         Ok(ids)
     }
@@ -646,7 +616,7 @@ impl<M: Model> Relation<M> {
         let sql = format!("DELETE FROM \"{0}\" WHERE \"id\" IN ({1})", M::TABLE, self.select_sql(&format!("\"{}\".\"id\"", M::TABLE)));
         let started = Instant::now();
         let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
-        let n = with_connection(|c| Ok(c.execute(&sql, rusqlite::params_from_iter(values.iter()))?))?;
+        let n = with_connection(|c| c.execute(&sql, &values))?;
         log_sql(&format!("{} Delete All", M::MODEL_NAME), &sql, &self.binds, started);
         Ok(n)
     }
@@ -669,7 +639,7 @@ impl<M: Model> Relation<M> {
         let sql = format!("SELECT COUNT(*){}", self.from_sql());
         let started = Instant::now();
         let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
-        let n = with_connection(|c| Ok(c.query_row(&sql, rusqlite::params_from_iter(values.iter()), |r| r.get(0))?))?;
+        let n = with_connection(|c| c.query_row(&sql, &values))?;
         log_sql(&format!("{} Count", M::MODEL_NAME), &sql, &self.binds, started);
         Ok(n)
     }
@@ -760,7 +730,7 @@ impl Errors {
     }
 
     /// `validates :slug, uniqueness: true`
-    pub fn validates_uniqueness_of<M: Model>(&mut self, record: &M, attribute: &str, value: impl ToSql) {
+    pub fn validates_uniqueness_of<M: Model>(&mut self, record: &M, attribute: &str, value: impl ToValue) {
         let rel = M::where_eq(attribute, value).where_("id != ?", &[&record.id()]);
         if rel.exists().unwrap_or(false) {
             self.add(attribute, "has already been taken");
