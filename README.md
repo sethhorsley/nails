@@ -23,6 +23,12 @@ controller and model code, no `.await`.
 | `Post.where(title: "x").order(...)`    | `Post::where_eq("title", "x").order("...").load()` |
 | `has_many :comments, dependent: :destroy` | `#[has_many(Comment, dependent = destroy)]` on the struct |
 | `belongs_to :post`                     | `#[belongs_to(Post)] pub post_id: i64`             |
+| `has_one :profile, dependent: :destroy` | `#[has_one(Profile, dependent = destroy)]` → `profile()`, `create_profile` |
+| `has_many :tags, through: :taggings`   | `#[has_many(Tag, through = Tagging)]` → `post.tags()` |
+| `Post.includes(:comments, :user)`      | `Post::query().includes(Post::COMMENTS).includes(Post::USER).load_included()?` |
+| `post.comments` (preloaded)            | `post.many(Post::COMMENTS)`; `{{ post.comments }}` in templates |
+| `Post.where(id: [1, 2])`, `joins(...)` | `.where_in("id", &[1, 2])`, `.joins("INNER JOIN ...")` |
+| `assert_queries_count(2) { }`          | `assert_queries_count(2, \|\| { ... })`             |
 | `post.comments.create(params)`         | `post.comments().create(&params)?`                 |
 | `before_save :set_slug`                | `#[nails(callbacks)]` + `impl Callbacks { fn before_save }` |
 | `before_action :authenticate, only: [:edit]` | `fn before_action(c)` + `c.action_in(&["edit"])` |
@@ -63,6 +69,6 @@ controller and model code, no `.await`.
 
 ## Not built yet
 
-`has_one`, `has_many :through`, eager loading (`includes`), Action Cable,
+Polymorphic associations, `<<` on through associations, Action Cable,
 Active Storage, encrypted credentials, a stateful console, Postgres/MySQL,
 system tests (browser), `assert_select`, and Kamal deploys. Session cookies are signed, not encrypted.

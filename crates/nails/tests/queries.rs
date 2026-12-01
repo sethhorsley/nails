@@ -1,0 +1,155 @@
+//! has_one, has_many :through, belongs_to and eager loading with includes.
+
+use nails::migration::{self, Migration, Schema};
+use nails::prelude::*;
+use nails::testing::assert_queries_count;
+
+#[derive(Model, Debug, Clone, Default)]
+#[has_one(Profile, dependent = destroy)]
+#[has_many(Post)]
+pub struct User {
+    pub id: i64,
+    pub name: String,
+}
+impl Validations for User {}
+
+#[derive(Model, Debug, Clone, Default)]
+pub struct Profile {
+    pub id: i64,
+    #[belongs_to(User)]
+    pub user_id: i64,
+    pub bio: String,
+}
+impl Validations for Profile {}
+
+#[derive(Model, Debug, Clone, Default)]
+#[has_many(Comment)]
+#[has_many(Tag, through = Tagging)]
+pub struct Post {
+    pub id: i64,
+    #[belongs_to(User)]
+    pub user_id: i64,
+    pub title: String,
+}
+impl Validations for Post {}
+
+#[derive(Model, Debug, Clone, Default)]
+pub struct Comment {
+    pub id: i64,
+    #[belongs_to(Post)]
+    pub post_id: i64,
+    pub body: String,
+}
+impl Validations for Comment {}
+
+#[derive(Model, Debug, Clone, Default)]
+pub struct Tag {
+    pub id: i64,
+    pub name: String,
+}
+impl Validations for Tag {}
+
+#[derive(Model, Debug, Clone, Default)]
+pub struct Tagging {
+    pub id: i64,
+    #[belongs_to(Post)]
+    pub post_id: i64,
+    #[belongs_to(Tag)]
+    pub tag_id: i64,
+}
+impl Validations for Tagging {}
+
+fn schema(m: &mut Schema) {
+    m.create_table("users", |t| {
+        t.string("name");
+    });
+    m.create_table("profiles", |t| {
+        t.references("user");
+        t.text("bio");
+    });
+    m.create_table("posts", |t| {
+        t.references("user");
+        t.string("title");
+    });
+    m.create_table("comments", |t| {
+        t.references("post");
+        t.text("body");
+    });
+    m.create_table("tags", |t| {
+        t.string("name");
+    });
+    m.create_table("taggings", |t| {
+        t.references("post");
+        t.references("tag");
+    });
+}
+
+fn p(pairs: &[(&str, &str)]) -> Params {
+    Params::from_pairs(pairs)
+}
+
+#[test]
+fn associations_and_includes() {
+    let db = std::env::temp_dir().join(format!("nails_queries_{}.sqlite3", std::process::id()));
+    let _ = std::fs::remove_file(&db);
+    nails::record::establish_connection(&db);
+    migration::migrate(&[Migration::new("1", "Schema", schema)]).unwrap();
+
+    // has_one with build/create and dependent destroy
+    let ada = User::create(&p(&[("name", "Ada")])).unwrap();
+    assert!(ada.profile().unwrap().is_none());
+    assert_eq!(ada.build_profile(&p(&[("bio", "x")])).user_id, ada.id);
+    ada.create_profile(&p(&[("bio", "Mathematician")])).unwrap();
+    assert_eq!(ada.profile().unwrap().unwrap().bio, "Mathematician");
+
+    // has_many :through
+    let rust = Tag::create(&p(&[("name", "rust")])).unwrap();
+    let rails = Tag::create(&p(&[("name", "rails")])).unwrap();
+    let mut posts = vec![];
+    for (i, title) in ["One", "Two", "Three"].iter().enumerate() {
+        let post = ada.posts().create(&p(&[("title", title)])).unwrap();
+        for _ in 0..i {
+            post.comments().create(&p(&[("body", "hi")])).unwrap();
+        }
+        Tagging::create(&p(&[("post_id", &post.id.to_string()), ("tag_id", &rust.id.to_string())])).unwrap();
+        if i == 2 {
+            Tagging::create(&p(&[("post_id", &post.id.to_string()), ("tag_id", &rails.id.to_string())])).unwrap();
+        }
+        posts.push(post);
+    }
+    let names: Vec<String> = posts[2].tags().order("tags.name").load().unwrap().into_iter().map(|t| t.name).collect();
+    assert_eq!(names, ["rails", "rust"]);
+    assert_eq!(posts[0].tags().count().unwrap(), 1);
+    assert_eq!(Post::query().where_in("id", &[posts[0].id, posts[2].id]).count().unwrap(), 2);
+    assert_eq!(Post::query().where_in("id", &[]).count().unwrap(), 0);
+
+    // includes: 1 query for posts + 1 per association, however many posts
+    let loaded = assert_queries_count(4, || {
+        Post::query().order("id").includes(Post::COMMENTS).includes(Post::TAGS).includes(Post::USER).load_included().unwrap()
+    });
+    let loaded = assert_queries_count(0, || loaded);
+    assert_eq!(loaded.iter().map(|p| p.many(Post::COMMENTS).len()).collect::<Vec<_>>(), [0, 1, 2]);
+    assert_eq!(loaded.iter().map(|p| p.many(Post::TAGS).len()).collect::<Vec<_>>(), [1, 1, 2]);
+    assert!(loaded.iter().all(|p| p.one(Post::USER).map(|u| u.name.as_str()) == Some("Ada")));
+    assert_eq!(loaded[0].title, "One", "Loaded derefs to the record");
+
+    // templates see post.comments / post.user as plain fields
+    let json = serde_json::to_value(&loaded[2]).unwrap();
+    assert_eq!(json["title"], "Three");
+    assert_eq!(json["comments"].as_array().unwrap().len(), 2);
+    assert_eq!(json["user"]["name"], "Ada");
+
+    // has_one preload, and belongs_to back to the owner
+    let users = User::query().includes(User::PROFILE).load_included().unwrap();
+    assert_eq!(users[0].one(User::PROFILE).unwrap().bio, "Mathematician");
+    let profiles = Profile::query().includes(Profile::USER).load_included().unwrap();
+    assert_eq!(profiles[0].one(Profile::USER).unwrap().name, "Ada");
+
+    // dependent destroy on has_one
+    let grace = User::create(&p(&[("name", "Grace")])).unwrap();
+    grace.create_profile(&p(&[("bio", "Admiral")])).unwrap();
+    grace.destroy().unwrap();
+    assert_eq!(Profile::count().unwrap(), 1);
+
+    let _ = std::fs::remove_file(&db);
+}

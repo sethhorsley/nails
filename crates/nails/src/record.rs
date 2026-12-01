@@ -16,6 +16,7 @@ use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 
 use crate::DateTime;
+use crate::assoc::{Loaded, Preload};
 use crate::error::{Error, Result};
 use crate::params::Params;
 
@@ -126,7 +127,20 @@ pub fn to_value<T: ToSql + ?Sized>(v: &T) -> Value {
     }
 }
 
+thread_local! {
+    static QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// SQL queries run on this thread so far (transactions excluded). Backs
+/// `assert_queries_count` in tests.
+pub fn query_count() -> usize {
+    QUERIES.get()
+}
+
 pub(crate) fn log_sql(name: &str, sql: &str, binds: &[(String, Value)], started: Instant) {
+    if name != "TRANSACTION" {
+        QUERIES.set(QUERIES.get() + 1);
+    }
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     let color = match sql.split_whitespace().next().unwrap_or("") {
         "SELECT" => "34",
@@ -433,12 +447,14 @@ pub struct Relation<M> {
     offset: Option<i64>,
     /// Attributes new records built through this relation get (`post.comments.build`).
     scope: Vec<(String, String)>,
+    joins: Vec<String>,
+    includes: Vec<Box<dyn Preload<M>>>,
     _model: PhantomData<M>,
 }
 
 impl<M: Model> Relation<M> {
     pub fn new() -> Self {
-        Self { wheres: vec![], binds: vec![], order: None, limit: None, offset: None, scope: vec![], _model: PhantomData }
+        Self { wheres: vec![], binds: vec![], order: None, limit: None, offset: None, scope: vec![], joins: vec![], includes: vec![], _model: PhantomData }
     }
 
     pub fn where_(mut self, condition: &str, binds: &[&dyn ToSql]) -> Self {
@@ -492,12 +508,58 @@ impl<M: Model> Relation<M> {
         self
     }
 
+    /// `Post.where(id: [1, 2, 3])` is `Post::query().where_in("id", &[1, 2, 3])`.
+    pub fn where_in(self, column: &str, ids: &[i64]) -> Self {
+        let expr = format!("\"{}\".\"{column}\"", M::TABLE);
+        self.where_in_expr(&expr, ids)
+    }
+
+    /// `IN (...)` against any SQL expression, such as a joined table's column.
+    pub fn where_in_expr(mut self, expr: &str, ids: &[i64]) -> Self {
+        if ids.is_empty() {
+            self.wheres.push("1=0".into());
+        } else {
+            self.wheres.push(format!("{expr} IN ({})", vec!["?"; ids.len()].join(", ")));
+            self.binds.extend(ids.iter().map(|id| (expr.trim_matches('"').rsplit("\".\"").next().unwrap_or("id").to_string(), Value::Integer(*id))));
+        }
+        self
+    }
+
+    /// `joins("INNER JOIN ...")`, as raw SQL.
+    pub fn joins(mut self, sql: &str) -> Self {
+        self.joins.push(sql.to_string());
+        self
+    }
+
+    /// `Post.includes(:comments)`: preload an association for every record,
+    /// one query per association. Finish with `load_included()`.
+    pub fn includes(mut self, association: impl Preload<M> + 'static) -> Self {
+        self.includes.push(Box::new(association));
+        self
+    }
+
+    /// Loads the records with their `includes` attached.
+    pub fn load_included(mut self) -> Result<Vec<Loaded<M>>> {
+        let preloads = std::mem::take(&mut self.includes);
+        let records = self.load()?;
+        crate::assoc::attach(records, &preloads)
+    }
+
     fn where_sql(&self) -> String {
         if self.wheres.is_empty() { String::new() } else { format!(" WHERE {}", self.wheres.join(" AND ")) }
     }
 
+    fn from_sql(&self) -> String {
+        let joins: String = self.joins.iter().map(|j| format!(" {j}")).collect();
+        format!(" FROM \"{}\"{joins}{}", M::TABLE, self.where_sql())
+    }
+
     pub fn to_sql(&self) -> String {
-        let mut sql = format!("SELECT \"{0}\".* FROM \"{0}\"{1}", M::TABLE, self.where_sql());
+        self.select_sql(&format!("\"{}\".*", M::TABLE))
+    }
+
+    fn select_sql(&self, select: &str) -> String {
+        let mut sql = format!("SELECT {select}{}", self.from_sql());
         if let Some(o) = &self.order {
             sql.push_str(&format!(" ORDER BY {o}"));
         }
@@ -523,13 +585,28 @@ impl<M: Model> Relation<M> {
         Ok(rows)
     }
 
+    /// Loads records with the value of `owner_expr` alongside each, for
+    /// grouping preloaded associations by owner.
+    pub(crate) fn load_pairs(self, owner_expr: &str) -> Result<Vec<(i64, M)>> {
+        let sql = self.select_sql(&format!("\"{}\".*, {owner_expr} AS \"__nails_owner\"", M::TABLE));
+        let started = Instant::now();
+        let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
+        let rows = with_connection(|c| {
+            let mut stmt = c.prepare_cached(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| Ok((r.get("__nails_owner")?, M::from_row(r)?)))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        log_sql(&format!("{} Load", M::MODEL_NAME), &sql, &self.binds, started);
+        Ok(rows)
+    }
+
     pub fn first(self) -> Result<Option<M>> {
         let rel = if self.limit.is_none() { self.limit(1) } else { self };
         Ok(rel.load()?.into_iter().next())
     }
 
     pub fn count(self) -> Result<i64> {
-        let sql = format!("SELECT COUNT(*) FROM \"{}\"{}", M::TABLE, self.where_sql());
+        let sql = format!("SELECT COUNT(*){}", self.from_sql());
         let started = Instant::now();
         let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
         let n = with_connection(|c| Ok(c.query_row(&sql, rusqlite::params_from_iter(values.iter()), |r| r.get(0))?))?;

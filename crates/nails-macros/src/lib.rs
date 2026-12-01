@@ -19,8 +19,15 @@ use syn::{Data, DeriveInput, Fields, Ident, LitStr, Path, parse_macro_input};
 /// - `#[belongs_to(Post)]` on a `post_id: i64` field adds `comment.post()` and
 ///   the "Post must exist" validation. Add `optional` to skip the validation.
 ///
+/// - `#[has_one(Profile)]` adds `user.profile()`, `build_profile` and
+///   `create_profile`; `dependent = destroy` works here too.
+/// - `#[has_many(Tag, through = Tagging)]` adds `post.tags()` via a JOIN.
+///
+/// Every association also gets a typed constant (`Post::COMMENTS`) for
+/// eager loading with `.includes(...)`.
+///
 /// Callbacks: add `#[nails(callbacks)]` and implement `nails::Callbacks`.
-#[proc_macro_derive(Model, attributes(nails, has_many, belongs_to))]
+#[proc_macro_derive(Model, attributes(nails, has_many, has_one, belongs_to))]
 pub fn derive_model(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match expand(input) {
@@ -33,6 +40,8 @@ struct HasMany {
     model: Path,
     foreign_key: Option<String>,
     dependent_destroy: bool,
+    through: Option<Path>,
+    one: bool,
 }
 
 struct BelongsTo {
@@ -64,7 +73,8 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 }
                 Ok(())
             })?;
-        } else if attr.path().is_ident("has_many") {
+        } else if attr.path().is_ident("has_many") || attr.path().is_ident("has_one") {
+            let one = attr.path().is_ident("has_one");
             let mut assoc: Option<HasMany> = None;
             attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("dependent") {
@@ -76,14 +86,20 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 } else if meta.path.is_ident("foreign_key") {
                     let v: LitStr = meta.value()?.parse()?;
                     assoc.as_mut().ok_or_else(|| meta.error("name the model first"))?.foreign_key = Some(v.value());
+                } else if meta.path.is_ident("through") {
+                    if one {
+                        return Err(meta.error("`through` is only supported on has_many"));
+                    }
+                    let v: Path = meta.value()?.parse()?;
+                    assoc.as_mut().ok_or_else(|| meta.error("name the model first"))?.through = Some(v);
                 } else if assoc.is_none() {
-                    assoc = Some(HasMany { model: meta.path.clone(), foreign_key: None, dependent_destroy: false });
+                    assoc = Some(HasMany { model: meta.path.clone(), foreign_key: None, dependent_destroy: false, through: None, one });
                 } else {
-                    return Err(meta.error("expected `dependent = destroy` or `foreign_key = \"...\"`"));
+                    return Err(meta.error("expected `dependent = destroy`, `foreign_key = \"...\"` or `through = Model`"));
                 }
                 Ok(())
             })?;
-            has_many.push(assoc.ok_or_else(|| syn::Error::new_spanned(attr, "expected #[has_many(Model)]"))?);
+            has_many.push(assoc.ok_or_else(|| syn::Error::new_spanned(attr, "expected #[has_many(Model)] or #[has_one(Model)]"))?);
         }
     }
     let param_key = cruet::to_snake_case(&model_name);
@@ -127,33 +143,91 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let touch_created = has_created.then(|| quote! { if creating { self.created_at = now; } });
     let touch_updated = has_updated.then(|| quote! { self.updated_at = now; });
 
-    // has_many: post.comments() -> Relation<Comment>
+    let assoc_name = |a: &HasMany| {
+        let base = cruet::to_snake_case(&last_ident(&a.model));
+        if a.one { base } else { cruet::to_plural(&base) }
+    };
+
+    // has_many / has_one / through: methods plus a typed Association constant.
     let has_many_methods = has_many.iter().map(|a| {
         let model = &a.model;
-        let method = format_ident!("{}", cruet::to_plural(&cruet::to_snake_case(&last_ident(model))));
+        let name = assoc_name(a);
+        let method = format_ident!("{}", name);
+        let constant = format_ident!("{}", name.to_uppercase());
         let fk = a.foreign_key.clone().unwrap_or_else(|| format!("{param_key}_id"));
+        if let Some(through) = &a.through {
+            let target_key = format!("{}_id", cruet::to_snake_case(&last_ident(model)));
+            return quote! {
+                pub const #constant: ::nails::Association<#ident, #model> = ::nails::Association::new(#name, ::nails::AssociationKind::Through {
+                    table: <#through as ::nails::Model>::TABLE,
+                    owner_key: #fk,
+                    target_key: #target_key,
+                });
+
+                pub fn #method(&self) -> ::nails::Relation<#model> {
+                    let through = <#through as ::nails::Model>::TABLE;
+                    let target = <#model as ::nails::Model>::TABLE;
+                    ::nails::Relation::<#model>::new()
+                        .joins(&format!("INNER JOIN \"{through}\" ON \"{target}\".\"id\" = \"{through}\".\"{}\"", #target_key))
+                        .where_(&format!("\"{through}\".\"{}\" = ?", #fk), &[&self.id])
+                }
+            };
+        }
+        if a.one {
+            let build = format_ident!("build_{}", name);
+            let create = format_ident!("create_{}", name);
+            return quote! {
+                pub const #constant: ::nails::Association<#ident, #model> = ::nails::Association::new(#name, ::nails::AssociationKind::HasOne { foreign_key: #fk });
+
+                pub fn #method(&self) -> ::nails::Result<Option<#model>> {
+                    ::nails::Relation::<#model>::new().scoped(#fk, self.id).first()
+                }
+
+                pub fn #build(&self, attributes: &::nails::Params) -> #model {
+                    ::nails::Relation::<#model>::new().scoped(#fk, self.id).build(attributes)
+                }
+
+                pub fn #create(&self, attributes: &::nails::Params) -> ::nails::Result<#model> {
+                    ::nails::Relation::<#model>::new().scoped(#fk, self.id).create(attributes)
+                }
+            };
+        }
         quote! {
+            pub const #constant: ::nails::Association<#ident, #model> = ::nails::Association::new(#name, ::nails::AssociationKind::HasMany { foreign_key: #fk });
+
             pub fn #method(&self) -> ::nails::Relation<#model> {
                 ::nails::Relation::<#model>::new().scoped(#fk, self.id)
             }
         }
     });
-    let dependents = has_many.iter().filter(|a| a.dependent_destroy).map(|a| {
-        let method = format_ident!("{}", cruet::to_plural(&cruet::to_snake_case(&last_ident(&a.model))));
-        quote! {
-            for child in self.#method().load()? {
-                ::nails::Model::destroy(&child)?;
+    let dependents = has_many.iter().filter(|a| a.dependent_destroy && a.through.is_none()).map(|a| {
+        let method = format_ident!("{}", assoc_name(a));
+        if a.one {
+            quote! {
+                if let Some(child) = self.#method()? {
+                    ::nails::Model::destroy(&child)?;
+                }
+            }
+        } else {
+            quote! {
+                for child in self.#method().load()? {
+                    ::nails::Model::destroy(&child)?;
+                }
             }
         }
     });
 
-    // belongs_to: comment.post() -> Result<Post>
+    // belongs_to: comment.post() -> Result<Post>, plus Comment::POST
     let belongs_to_methods = belongs_to.iter().map(|a| {
         let model = &a.model;
         let field = &a.field;
         let name = field.to_string();
-        let method = format_ident!("{}", name.strip_suffix("_id").unwrap_or(&name));
+        let base = name.strip_suffix("_id").unwrap_or(&name).to_string();
+        let method = format_ident!("{}", base);
+        let constant = format_ident!("{}", base.to_uppercase());
         quote! {
+            pub const #constant: ::nails::Association<#ident, #model> = ::nails::Association::new(#base, ::nails::AssociationKind::BelongsTo { foreign_key: #name });
+
             pub fn #method(&self) -> ::nails::Result<#model> {
                 <#model as ::nails::Model>::find(self.#field)
             }

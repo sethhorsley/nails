@@ -10,6 +10,7 @@
 //! | `bin/rails`                  | the `nails` CLI + [`Application::run`]  |
 
 pub mod app;
+pub mod assoc;
 pub mod controller;
 pub mod error;
 pub mod jobs;
@@ -23,6 +24,7 @@ pub mod testing;
 pub mod view;
 
 pub use app::Application;
+pub use assoc::{Association, AssociationKind, Loaded};
 pub use controller::{Controller, Ctx, Request, Response};
 pub use error::{Error, Result};
 pub use jobs::{Job, Jobs};
@@ -85,8 +87,8 @@ pub mod health {
 /// Everything a controller or model file needs: `use nails::prelude::*;`
 pub mod prelude {
     pub use crate::{
-        Callbacks, Controller, Ctx, Date, DateTime, Error, Errors, Job, Mail, Model, Params, Relation, Response, Result, Routes, ToParam,
-        Validations, context, transaction,
+        Association, Callbacks, Controller, Ctx, Date, DateTime, Error, Errors, Job, Loaded, Mail, Model, Params, Relation, Response, Result,
+        Routes, ToParam, Validations, context, transaction,
     };
 }
 

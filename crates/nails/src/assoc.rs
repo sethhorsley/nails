@@ -1,0 +1,196 @@
+//! Association metadata and eager loading (`includes`).
+//!
+//! `#[derive(Model)]` generates one typed constant per association, such as
+//! `Post::COMMENTS: Association<Post, Comment>`. Pass them to
+//! `Relation::includes` to load each association in a single query instead of
+//! one per record, then read them back with [`Loaded::many`] / [`Loaded::one`].
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::marker::PhantomData;
+use std::ops::Deref;
+
+use serde::{Serialize, Serializer};
+
+use crate::error::{Error, Result};
+use crate::record::{Model, Relation};
+
+#[derive(Clone, Copy, Debug)]
+pub enum AssociationKind {
+    /// `has_many :comments` (foreign key on the target)
+    HasMany { foreign_key: &'static str },
+    /// `has_one :profile` (foreign key on the target)
+    HasOne { foreign_key: &'static str },
+    /// `belongs_to :post` (foreign key on the owner)
+    BelongsTo { foreign_key: &'static str },
+    /// `has_many :tags, through: :taggings`
+    Through { table: &'static str, owner_key: &'static str, target_key: &'static str },
+}
+
+/// A typed association from `O` to `T`.
+pub struct Association<O, T> {
+    pub name: &'static str,
+    pub kind: AssociationKind,
+    _types: PhantomData<fn() -> (O, T)>,
+}
+
+impl<O, T> Clone for Association<O, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<O, T> Copy for Association<O, T> {}
+
+impl<O, T> Association<O, T> {
+    pub const fn new(name: &'static str, kind: AssociationKind) -> Self {
+        Self { name, kind, _types: PhantomData }
+    }
+}
+
+type Slot = (Box<dyn Any + Send + Sync>, serde_json::Value);
+
+/// Something `includes` can preload for a list of `O` records.
+pub trait Preload<O> {
+    fn name(&self) -> &'static str;
+    /// One slot per record, in the same order as `records`.
+    fn preload(&self, records: &[O]) -> Result<Vec<Slot>>;
+}
+
+fn attribute_i64<M: Serialize>(record: &M, name: &str) -> Option<i64> {
+    serde_json::to_value(record).ok()?.get(name)?.as_i64()
+}
+
+fn to_json<V: Serialize>(v: &V) -> serde_json::Value {
+    serde_json::to_value(v).unwrap_or_default()
+}
+
+impl<O, T> Preload<O> for Association<O, T>
+where
+    O: Model,
+    T: Model + Send + Sync + 'static,
+{
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn preload(&self, records: &[O]) -> Result<Vec<Slot>> {
+        let ids: Vec<i64> = records.iter().map(Model::id).collect();
+        let grouped = |pairs: Vec<(i64, T)>| {
+            let mut map: HashMap<i64, Vec<T>> = HashMap::new();
+            for (owner, record) in pairs {
+                map.entry(owner).or_default().push(record);
+            }
+            map
+        };
+        Ok(match self.kind {
+            AssociationKind::HasMany { foreign_key } => {
+                let column = format!("\"{}\".\"{foreign_key}\"", T::TABLE);
+                let mut map = grouped(Relation::<T>::new().where_in_expr(&column, &ids).load_pairs(&column)?);
+                ids.iter().map(|id| many_slot(map.remove(id).unwrap_or_default())).collect()
+            }
+            AssociationKind::Through { table, owner_key, target_key } => {
+                let column = format!("\"{table}\".\"{owner_key}\"");
+                let join = format!("INNER JOIN \"{table}\" ON \"{}\".\"id\" = \"{table}\".\"{target_key}\"", T::TABLE);
+                let mut map = grouped(Relation::<T>::new().joins(&join).where_in_expr(&column, &ids).load_pairs(&column)?);
+                ids.iter().map(|id| many_slot(map.remove(id).unwrap_or_default())).collect()
+            }
+            AssociationKind::HasOne { foreign_key } => {
+                let column = format!("\"{}\".\"{foreign_key}\"", T::TABLE);
+                let mut map = grouped(Relation::<T>::new().where_in_expr(&column, &ids).load_pairs(&column)?);
+                ids.iter().map(|id| one_slot(map.remove(id).and_then(|v| v.into_iter().next()))).collect()
+            }
+            AssociationKind::BelongsTo { foreign_key } => {
+                let keys: Vec<Option<i64>> = records.iter().map(|r| attribute_i64(r, foreign_key)).collect();
+                let mut wanted: Vec<i64> = keys.iter().flatten().copied().collect();
+                wanted.sort_unstable();
+                wanted.dedup();
+                let column = format!("\"{}\".\"id\"", T::TABLE);
+                let found: HashMap<i64, T> = Relation::<T>::new().where_in_expr(&column, &wanted).load_pairs(&column)?.into_iter().collect();
+                keys.iter().map(|k| one_slot(k.and_then(|k| found.get(&k).cloned()))).collect()
+            }
+        })
+    }
+}
+
+fn many_slot<T: Serialize + Send + Sync + 'static>(records: Vec<T>) -> Slot {
+    let json = to_json(&records);
+    (Box::new(records), json)
+}
+
+fn one_slot<T: Serialize + Send + Sync + 'static>(record: Option<T>) -> Slot {
+    let json = to_json(&record);
+    (Box::new(record), json)
+}
+
+/// A record with preloaded associations. Derefs to the record, and serializes
+/// as the record's fields plus one key per association, so templates can
+/// write `post.comments`.
+pub struct Loaded<M> {
+    record: M,
+    associations: Vec<(&'static str, Slot)>,
+}
+
+impl<M> Deref for Loaded<M> {
+    type Target = M;
+    fn deref(&self) -> &M {
+        &self.record
+    }
+}
+
+impl<M> Loaded<M> {
+    fn slot(&self, name: &str) -> &(dyn Any + Send + Sync) {
+        self.associations
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, (value, _))| value.as_ref())
+            .unwrap_or_else(|| panic!("association `{name}` was not preloaded; add .includes(...) for it"))
+    }
+
+    /// The preloaded records of a `has_many` (or `through`) association.
+    pub fn many<T: 'static>(&self, association: Association<M, T>) -> &[T] {
+        self.slot(association.name).downcast_ref::<Vec<T>>().map(Vec::as_slice).expect("association type mismatch")
+    }
+
+    /// The preloaded record of a `has_one` or `belongs_to` association.
+    pub fn one<T: 'static>(&self, association: Association<M, T>) -> Option<&T> {
+        self.slot(association.name).downcast_ref::<Option<T>>().expect("association type mismatch").as_ref()
+    }
+
+    pub fn into_record(self) -> M {
+        self.record
+    }
+}
+
+impl<M: Serialize> Serialize for Loaded<M> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut value = serde_json::to_value(&self.record).map_err(serde::ser::Error::custom)?;
+        if let serde_json::Value::Object(map) = &mut value {
+            for (name, (_, json)) in &self.associations {
+                map.insert(name.to_string(), json.clone());
+            }
+        }
+        value.serialize(serializer)
+    }
+}
+
+impl<M: std::fmt::Debug> std::fmt::Debug for Loaded<M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = self.associations.iter().map(|(n, _)| *n).collect();
+        f.debug_struct("Loaded").field("record", &self.record).field("includes", &names).finish()
+    }
+}
+
+pub(crate) fn attach<M: Model>(records: Vec<M>, preloads: &[Box<dyn Preload<M>>]) -> Result<Vec<Loaded<M>>> {
+    let mut slots: Vec<Vec<(&'static str, Slot)>> = records.iter().map(|_| vec![]).collect();
+    for preload in preloads {
+        let loaded = preload.preload(&records)?;
+        if loaded.len() != records.len() {
+            return Err(Error::Other(format!("preloading {} returned the wrong number of rows", preload.name())));
+        }
+        for (i, slot) in loaded.into_iter().enumerate() {
+            slots[i].push((preload.name(), slot));
+        }
+    }
+    Ok(records.into_iter().zip(slots).map(|(record, associations)| Loaded { record, associations }).collect())
+}

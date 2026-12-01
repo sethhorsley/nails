@@ -151,6 +151,16 @@ pub fn assert_no_difference<T>(count: impl Fn() -> i64, block: impl FnOnce() -> 
     assert_difference(count, 0, block)
 }
 
+/// `assert_queries_count(2) { ... }`: exactly `n` SQL queries run in `block`.
+#[track_caller]
+pub fn assert_queries_count<T>(n: usize, block: impl FnOnce() -> T) -> T {
+    let before = crate::record::query_count();
+    let result = block();
+    let ran = crate::record::query_count() - before;
+    assert_eq!(ran, n, "expected {n} queries, but {ran} ran");
+    result
+}
+
 /// Jobs waiting in the queue right now.
 pub fn enqueued_jobs() -> i64 {
     with_connection(|c| {
