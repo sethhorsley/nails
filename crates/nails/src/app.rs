@@ -392,7 +392,7 @@ async fn handle(State(app): State<Arc<AppState>>, ConnectInfo(addr): ConnectInfo
     // Plain HTTP requests fall through to `dispatch`, which redirects them.
     if request.is_get()
         && (!app.force_ssl || request.is_ssl())
-        && let Some(resp) = serve_static(&app.root, &request.path).await
+        && let Some(resp) = serve_static(&app.root, app.env == "production", &parts).await
     {
         return resp;
     }
@@ -435,7 +435,13 @@ fn body_error_status(e: &axum::Error) -> StatusCode {
     StatusCode::BAD_REQUEST
 }
 
-async fn serve_static(root: &Path, path: &str) -> Option<axum::response::Response> {
+/// Serves a file from `public/` with ETags, `Last-Modified`, ranges and
+/// precompressed `.br`/`.gz` variants. Returns `None` when no file matches so
+/// the request falls through to routing.
+async fn serve_static(root: &Path, production: bool, parts: &axum::http::request::Parts) -> Option<axum::response::Response> {
+    use tower::ServiceExt;
+
+    let path = parts.uri.path();
     if path.contains("..") {
         return None;
     }
@@ -443,23 +449,37 @@ async fn serve_static(root: &Path, path: &str) -> Option<axum::response::Respons
     if file.is_dir() {
         file = file.join("index.html");
     }
-    let bytes = tokio::fs::read(&file).await.ok()?;
-    let mime = match file.extension().and_then(|e| e.to_str()).unwrap_or("") {
-        "html" => "text/html; charset=utf-8",
-        "css" => "text/css",
-        "js" | "mjs" => "text/javascript",
-        "json" => "application/json",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "svg" => "image/svg+xml",
-        "ico" => "image/x-icon",
-        "webp" => "image/webp",
-        "txt" => "text/plain",
-        "woff2" => "font/woff2",
-        _ => "application/octet-stream",
-    };
-    Some(axum::response::Response::builder().header("content-type", mime).body(axum::body::Body::from(bytes)).unwrap())
+    if !file.is_file() {
+        return None;
+    }
+
+    let mut req = axum::http::Request::new(axum::body::Body::empty());
+    *req.method_mut() = parts.method.clone();
+    *req.uri_mut() = parts.uri.clone();
+    *req.headers_mut() = parts.headers.clone();
+    let service = tower_http::services::ServeFile::new(file).precompressed_br().precompressed_gzip();
+    let Ok(resp) = service.oneshot(req).await;
+    if resp.status() == axum::http::StatusCode::NOT_FOUND {
+        return None;
+    }
+    let mut resp = resp.map(axum::body::Body::new);
+    let headers = resp.headers_mut();
+    if let Some(text) = headers.get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).filter(|t| t.starts_with("text/") && !t.contains(';')) {
+        let with_charset = format!("{text}; charset=utf-8");
+        headers.insert(axum::http::header::CONTENT_TYPE, with_charset.parse().unwrap());
+    }
+    if production && path.starts_with("/assets/") && is_digested(path) {
+        headers.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("public, max-age=31536000, immutable"));
+    }
+    Some(resp)
+}
+
+/// Whether a file name carries a content digest, like `application-1a2b3c4d.css`.
+/// Only these are safe to cache forever, since a change gives them a new name.
+fn is_digested(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let stem = name.split('.').next().unwrap_or(name);
+    stem.rsplit_once('-').is_some_and(|(_, digest)| digest.len() >= 8 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// The full request lifecycle, run on a blocking worker thread.
@@ -824,5 +844,36 @@ mod tests {
         let too_big = axum::body::to_bytes(axum::body::Body::from("hello"), 2).await.unwrap_err();
         assert_eq!(body_error_status(&too_big), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(body_error_status(&axum::Error::new(std::io::Error::other("connection reset"))), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn serves_public_files_with_validators_and_asset_caching() {
+        let root = std::env::temp_dir().join(format!("nails-static-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("public/assets")).unwrap();
+        std::fs::write(root.join("public/assets/app-1a2b3c4d.css"), "body{}").unwrap();
+        std::fs::write(root.join("public/assets/application.css"), "body{}").unwrap();
+        let parts = |path: &str, headers: &[(&str, &str)]| {
+            let mut req = axum::http::Request::get(path);
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            req.body(()).unwrap().into_parts().0
+        };
+
+        let resp = serve_static(&root, true, &parts("/assets/app-1a2b3c4d.css", &[])).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["content-type"], "text/css; charset=utf-8");
+        assert_eq!(resp.headers()["cache-control"], "public, max-age=31536000, immutable");
+        let etag = resp.headers()["etag"].to_str().unwrap().to_string();
+
+        let cached = serve_static(&root, true, &parts("/assets/app-1a2b3c4d.css", &[("if-none-match", &etag)])).await.unwrap();
+        assert_eq!(cached.status(), 304);
+
+        let plain = serve_static(&root, true, &parts("/assets/application.css", &[])).await.unwrap();
+        assert!(!plain.headers().contains_key("cache-control"));
+        let dev = serve_static(&root, false, &parts("/assets/app-1a2b3c4d.css", &[])).await.unwrap();
+        assert!(!dev.headers().contains_key("cache-control"));
+        assert!(serve_static(&root, true, &parts("/missing.txt", &[])).await.is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
