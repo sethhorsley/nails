@@ -29,6 +29,10 @@ controller and model code, no `.await`.
 | `has_many :comments, as: :commentable` | `#[has_many(Comment, as = commentable)]` (also `has_one`, `dependent = destroy`, `includes`) |
 | `g model Comment commentable:references{polymorphic}` | same; `t.references_polymorphic("commentable")` in the migration |
 | fixtures: `commentable: one (Post)`    | same                                               |
+| `post.comments << comment`, `post.comment_ids` | `post.add_comment(&mut comment)?`, `post.comment_ids()?` |
+| `post.tags << tag`, `post.tags.delete(tag)` | `post.add_tag(&mut tag)?`, `post.remove_tag(&tag)?` (join records only) |
+| `post.tag_ids = [1, 2]`                | `post.set_tag_ids(&[1, 2])?` (in a transaction)    |
+| `Post.where(...).ids`, `delete_all`, `destroy_all` | same names on `Relation`               |
 | `Post.includes(:comments, :user)`      | `Post::query().includes(Post::COMMENTS).includes(Post::USER).load_included()?` |
 | `post.comments` (preloaded)            | `post.many(Post::COMMENTS)`; `{{ post.comments }}` in templates |
 | `Post.where(id: [1, 2])`, `joins(...)` | `.where_in("id", &[1, 2])`, `.joins("INNER JOIN ...")` |
@@ -83,7 +87,7 @@ controller and model code, no `.await`.
 
 ## Not built yet
 
-`<<` on through associations, `includes` on a polymorphic belongs_to,
+`includes` on a polymorphic belongs_to,
 removing a reference column (SQLite needs a table rebuild), Action Cable,
 Active Storage, a stateful console, Postgres/MySQL,
 and Kamal deploys.

@@ -626,6 +626,40 @@ impl<M: Model> Relation<M> {
         Ok(rows)
     }
 
+    /// `Post.where(...).ids`
+    pub fn ids(self) -> Result<Vec<i64>> {
+        let sql = self.select_sql(&format!("\"{}\".\"id\"", M::TABLE));
+        let started = Instant::now();
+        let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
+        let ids = with_connection(|c| {
+            let mut stmt = c.prepare_cached(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<i64>>>()?)
+        })?;
+        log_sql(&format!("{} Ids", M::MODEL_NAME), &sql, &self.binds, started);
+        Ok(ids)
+    }
+
+    /// `delete_all`: one DELETE, skipping callbacks and dependents. Returns
+    /// the number of rows deleted.
+    pub fn delete_all(self) -> Result<usize> {
+        let sql = format!("DELETE FROM \"{0}\" WHERE \"id\" IN ({1})", M::TABLE, self.select_sql(&format!("\"{}\".\"id\"", M::TABLE)));
+        let started = Instant::now();
+        let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
+        let n = with_connection(|c| Ok(c.execute(&sql, rusqlite::params_from_iter(values.iter()))?))?;
+        log_sql(&format!("{} Delete All", M::MODEL_NAME), &sql, &self.binds, started);
+        Ok(n)
+    }
+
+    /// `destroy_all`: loads and destroys each record, running callbacks.
+    pub fn destroy_all(self) -> Result<Vec<M>> {
+        let records = self.load()?;
+        for record in &records {
+            record.destroy()?;
+        }
+        Ok(records)
+    }
+
     pub fn first(self) -> Result<Option<M>> {
         let rel = if self.limit.is_none() { self.limit(1) } else { self };
         Ok(rel.load()?.into_iter().next())

@@ -23,6 +23,10 @@ use syn::{Data, DeriveInput, Fields, Ident, LitStr, Path, parse_macro_input};
 ///   `create_profile`; `dependent = destroy` works here too.
 /// - `#[has_many(Tag, through = Tagging)]` adds `post.tags()` via a JOIN.
 ///
+/// Every has_many also gets `add_comment(&mut comment)` (`<<`) and
+/// `comment_ids()`. Through associations add `remove_tag(&tag)` and
+/// `set_tag_ids(&[..])`, which create and delete the join records.
+///
 /// Polymorphic associations:
 /// - `#[belongs_to(polymorphic)]` on a `commentable_id: i64` field, next to a
 ///   `commentable_type: String` field, adds `comment.commentable::<Post>()`
@@ -186,6 +190,15 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             Some(as_name) => format!("{as_name}_id"),
             None => a.foreign_key.clone().unwrap_or_else(|| format!("{param_key}_id")),
         };
+        let singular = cruet::to_snake_case(&last_ident(model));
+        let add = format_ident!("add_{}", singular);
+        let remove = format_ident!("remove_{}", singular);
+        let ids = format_ident!("{}_ids", singular);
+        let set_ids = format_ident!("set_{}_ids", singular);
+        let set_type = a.as_name.as_ref().map(|as_name| {
+            let type_column = format!("{as_name}_type");
+            quote! { ::nails::Model::assign_attribute(record, #type_column, #model_name); }
+        });
         let (scope, kind) = match &a.as_name {
             Some(as_name) => {
                 let type_column = format!("{as_name}_type");
@@ -208,6 +221,54 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     owner_key: #fk,
                     target_key: #target_key,
                 });
+
+                /// `post.tags << tag`: creates the join record, saving `record` first if it's new.
+                pub fn #add(&self, record: &mut #model) -> ::nails::Result<()> {
+                    if self.id == 0 {
+                        return Err(::nails::Error::Other(format!("can't add to the {} of an unsaved {}", #name, #model_name)));
+                    }
+                    if ::nails::Model::is_new_record(record) {
+                        ::nails::Model::save(record)?;
+                    }
+                    let mut join = <#through as ::nails::Model>::new(&::nails::Params::default());
+                    ::nails::Model::assign_attribute(&mut join, #fk, &self.id.to_string());
+                    ::nails::Model::assign_attribute(&mut join, #target_key, &::nails::Model::id(record).to_string());
+                    ::nails::Model::save(&mut join)
+                }
+
+                /// `post.tags.delete(tag)`: deletes the join records, not the tag.
+                pub fn #remove(&self, record: &#model) -> ::nails::Result<()> {
+                    ::nails::Relation::<#through>::new()
+                        .where_eq(#fk, self.id)
+                        .where_eq(#target_key, ::nails::Model::id(record))
+                        .delete_all()
+                        .map(|_| ())
+                }
+
+                /// `post.tag_ids`
+                pub fn #ids(&self) -> ::nails::Result<Vec<i64>> {
+                    self.#method().ids()
+                }
+
+                /// `post.tag_ids = [...]`: adds and removes join records to match.
+                pub fn #set_ids(&self, ids: &[i64]) -> ::nails::Result<()> {
+                    ::nails::transaction(|| {
+                        let current = self.#ids()?;
+                        let mut added: Vec<i64> = vec![];
+                        for id in ids {
+                            if !current.contains(id) && !added.contains(id) {
+                                let mut record = <#model as ::nails::Model>::find(*id)?;
+                                self.#add(&mut record)?;
+                                added.push(*id);
+                            }
+                        }
+                        let stale: Vec<i64> = current.into_iter().filter(|id| !ids.contains(id)).collect();
+                        if !stale.is_empty() {
+                            ::nails::Relation::<#through>::new().where_eq(#fk, self.id).where_in(#target_key, &stale).delete_all()?;
+                        }
+                        Ok(())
+                    })
+                }
 
                 pub fn #method(&self) -> ::nails::Relation<#model> {
                     let through = <#through as ::nails::Model>::TABLE;
@@ -242,6 +303,21 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
             pub fn #method(&self) -> ::nails::Relation<#model> {
                 ::nails::Relation::<#model>::new() #scope
+            }
+
+            /// `post.comments << comment`: points `record` at this record and saves it.
+            pub fn #add(&self, record: &mut #model) -> ::nails::Result<()> {
+                if self.id == 0 {
+                    return Err(::nails::Error::Other(format!("can't add to the {} of an unsaved {}", #name, #model_name)));
+                }
+                ::nails::Model::assign_attribute(record, #fk, &self.id.to_string());
+                #set_type
+                ::nails::Model::save(record)
+            }
+
+            /// `post.comment_ids`
+            pub fn #ids(&self) -> ::nails::Result<Vec<i64>> {
+                self.#method().ids()
             }
         }
     });
