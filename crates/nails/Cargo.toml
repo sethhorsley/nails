@@ -1,0 +1,21 @@
+[package]
+name = "nails"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = "0.8.9"
+base64 = "0.22"
+chrono = { version = "0.4.45", features = ["serde"] }
+cruet = "1.0.0"
+form_urlencoded = "1.2.3"
+hmac = "0.12"
+minijinja = { version = "2", features = ["loader"] }
+nails-macros = { version = "0.1.0", path = "../nails-macros" }
+rand = "0.8"
+rusqlite = { version = "0.43.0", features = ["bundled", "chrono"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "fs"] }
+

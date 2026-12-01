@@ -1,0 +1,550 @@
+//! ActiveRecord: a global SQLite connection, the `Model` trait that
+//! `#[derive(Model)]` implements, a chainable `Relation` query builder, and
+//! ActiveModel-style validation errors.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::marker::PhantomData;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use rusqlite::types::{ToSqlOutput, Value, ValueRef};
+use rusqlite::{Connection, Row, ToSql};
+use serde::ser::SerializeStruct;
+use serde::{Serialize, Serializer};
+
+use crate::DateTime;
+use crate::error::{Error, Result};
+use crate::params::Params;
+
+// ---------------------------------------------------------------------------
+// Connection handling
+// ---------------------------------------------------------------------------
+
+static DATABASE: OnceLock<PathBuf> = OnceLock::new();
+
+thread_local! {
+    static CONNECTION: RefCell<Option<Rc<Connection>>> = const { RefCell::new(None) };
+}
+
+/// `ActiveRecord::Base.establish_connection`. Called once at boot.
+pub fn establish_connection(path: impl AsRef<Path>) {
+    let path = path.as_ref().to_path_buf();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = DATABASE.set(path);
+}
+
+pub fn database_path() -> Option<&'static Path> {
+    DATABASE.get().map(PathBuf::as_path)
+}
+
+/// Runs `f` with this thread's connection, opening it on first use. Each
+/// worker thread keeps its own SQLite connection, so there is no pool to manage.
+pub fn with_connection<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let conn = CONNECTION.with(|cell| -> Result<Rc<Connection>> {
+        let mut slot = cell.borrow_mut();
+        if let Some(conn) = slot.as_ref() {
+            return Ok(conn.clone());
+        }
+        let path = DATABASE.get().ok_or_else(|| Error::Other("No database connection established".into()))?;
+        let conn = Connection::open(path)?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+        let conn = Rc::new(conn);
+        *slot = Some(conn.clone());
+        Ok(conn)
+    })?;
+    f(&conn)
+}
+
+/// `ActiveRecord::Base.transaction { ... }`
+pub fn transaction<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    with_connection(|c| Ok(c.execute_batch("BEGIN")?))?;
+    match f() {
+        Ok(v) => {
+            with_connection(|c| Ok(c.execute_batch("COMMIT")?))?;
+            Ok(v)
+        }
+        Err(e) => {
+            let _ = with_connection(|c| Ok(c.execute_batch("ROLLBACK")?));
+            Err(e)
+        }
+    }
+}
+
+/// Converts anything rusqlite can bind into an owned SQLite value.
+pub fn to_value<T: ToSql + ?Sized>(v: &T) -> Value {
+    match v.to_sql() {
+        Ok(ToSqlOutput::Borrowed(r)) => match r {
+            ValueRef::Null => Value::Null,
+            ValueRef::Integer(i) => Value::Integer(i),
+            ValueRef::Real(f) => Value::Real(f),
+            ValueRef::Text(t) => Value::Text(String::from_utf8_lossy(t).into_owned()),
+            ValueRef::Blob(b) => Value::Blob(b.to_vec()),
+        },
+        Ok(ToSqlOutput::Owned(v)) => v,
+        _ => Value::Null,
+    }
+}
+
+pub(crate) fn log_sql(name: &str, sql: &str, binds: &[(String, Value)], started: Instant) {
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    let color = match sql.split_whitespace().next().unwrap_or("") {
+        "SELECT" => "34",
+        "INSERT" => "32",
+        "UPDATE" => "33",
+        "DELETE" => "31",
+        _ => "35",
+    };
+    let binds = if binds.is_empty() {
+        String::new()
+    } else {
+        let shown: Vec<String> = binds.iter().map(|(k, v)| format!("[{k:?}, {}]", show_value(v))).collect();
+        format!("  [{}]", shown.join(", "))
+    };
+    crate::log(format!("  \x1b[1;36m{name} ({ms:.1}ms)\x1b[0m  \x1b[1;{color}m{sql}\x1b[0m{binds}"));
+}
+
+fn show_value(v: &Value) -> String {
+    match v {
+        Value::Null => "nil".into(),
+        Value::Integer(i) => i.to_string(),
+        Value::Real(f) => f.to_string(),
+        Value::Text(s) if s.len() > 50 => format!("{:?}", format!("{}...", &s[..s.floor_char_boundary(50)])),
+        Value::Text(s) => format!("{s:?}"),
+        Value::Blob(b) => format!("<{} bytes of binary data>", b.len()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
+
+/// Custom validations, the `validates` section of a Rails model. Generated
+/// models start with an empty impl.
+pub trait Validations {
+    fn validate(&self, _errors: &mut Errors) {}
+}
+
+/// Anything that can stand in a URL segment: `post_path(@post)`.
+pub trait ToParam {
+    fn to_param(&self) -> String;
+}
+
+impl<T: ToParam + ?Sized> ToParam for &T {
+    fn to_param(&self) -> String {
+        (**self).to_param()
+    }
+}
+
+macro_rules! to_param_display {
+    ($($t:ty),*) => {$( impl ToParam for $t { fn to_param(&self) -> String { self.to_string() } } )*};
+}
+to_param_display!(i64, i32, u32, u64, str, String);
+
+/// The ActiveRecord API. Implemented by `#[derive(Model)]`; every query and
+/// persistence method is provided.
+pub trait Model: Sized + Default + Clone + Serialize + Validations {
+    const TABLE: &'static str;
+    const MODEL_NAME: &'static str;
+    /// The key forms are nested under: `post` for `post[title]`.
+    const PARAM_KEY: &'static str;
+    /// Every column except `id`, in struct order.
+    const COLUMNS: &'static [&'static str];
+
+    fn id(&self) -> i64;
+    fn set_id(&mut self, id: i64);
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self>;
+    /// Values for `COLUMNS`, in the same order.
+    fn values(&self) -> Vec<Value>;
+    /// Type-casts and assigns one attribute; returns false for unknown names.
+    fn assign_attribute(&mut self, name: &str, value: &str) -> bool;
+    fn touch(&mut self, now: DateTime, creating: bool);
+
+    // -- Querying ----------------------------------------------------------
+
+    fn query() -> Relation<Self> {
+        Relation::new()
+    }
+
+    /// `Post.all`
+    fn all() -> Result<Vec<Self>> {
+        Self::query().load()
+    }
+
+    /// `Post.where("title LIKE ?", "%rust%")`
+    fn where_(condition: &str, binds: &[&dyn ToSql]) -> Relation<Self> {
+        Self::query().where_(condition, binds)
+    }
+
+    /// `Post.where(title: "Hello")`
+    fn where_eq(column: &str, value: impl ToSql) -> Relation<Self> {
+        Self::query().where_eq(column, value)
+    }
+
+    /// `Post.order(created_at: :desc)` is written `Post::order("created_at DESC")`.
+    fn order(order: &str) -> Relation<Self> {
+        Self::query().order(order)
+    }
+
+    fn limit(n: i64) -> Relation<Self> {
+        Self::query().limit(n)
+    }
+
+    /// `Post.find(id)`, raising RecordNotFound (404) when missing.
+    fn find(id: i64) -> Result<Self> {
+        Self::query().where_eq("id", id).limit(1).first()?.ok_or_else(|| {
+            Error::RecordNotFound(format!("Couldn't find {} with 'id'={id}", Self::MODEL_NAME))
+        })
+    }
+
+    /// `Post.find_by(title: "Hello")`
+    fn find_by(column: &str, value: impl ToSql) -> Result<Option<Self>> {
+        Self::query().where_eq(column, value).limit(1).first()
+    }
+
+    fn first() -> Result<Option<Self>> {
+        Self::query().order("id ASC").first()
+    }
+
+    fn last() -> Result<Option<Self>> {
+        Self::query().order("id DESC").first()
+    }
+
+    fn count() -> Result<i64> {
+        Self::query().count()
+    }
+
+    fn exists(id: i64) -> Result<bool> {
+        Ok(Self::query().where_eq("id", id).count()? > 0)
+    }
+
+    // -- Building ----------------------------------------------------------
+
+    /// `Post.new(post_params)`
+    fn new(attributes: &Params) -> Self {
+        let mut record = Self::default();
+        record.assign_attributes(attributes);
+        record
+    }
+
+    /// `Post.create(post_params)`: returns the record whether or not it saved,
+    /// like Rails. Use `create_bang` for the raising version.
+    fn create(attributes: &Params) -> Result<Self> {
+        let mut record = Self::new(attributes);
+        record.save()?;
+        Ok(record)
+    }
+
+    fn assign_attributes(&mut self, attributes: &Params) {
+        for (name, value) in attributes.iter() {
+            self.assign_attribute(name, value);
+        }
+    }
+
+    fn is_new_record(&self) -> bool {
+        self.id() == 0
+    }
+
+    fn is_persisted(&self) -> bool {
+        !self.is_new_record()
+    }
+
+    /// Runs validations and returns the errors (empty when valid).
+    fn errors(&self) -> Errors {
+        let mut errors = Errors::default();
+        self.validate(&mut errors);
+        errors
+    }
+
+    fn is_valid(&self) -> bool {
+        self.errors().is_empty()
+    }
+
+    // -- Persistence -------------------------------------------------------
+
+    /// `post.save`: validates, stamps timestamps, then INSERTs or UPDATEs.
+    /// Returns `Error::RecordInvalid(errors)` when validation fails.
+    fn save(&mut self) -> Result<()> {
+        let errors = self.errors();
+        if !errors.is_empty() {
+            return Err(Error::RecordInvalid(errors));
+        }
+        let now = crate::now();
+        let creating = self.is_new_record();
+        self.touch(now, creating);
+        let values = self.values();
+        let binds: Vec<(String, Value)> = Self::COLUMNS.iter().map(|c| c.to_string()).zip(values.iter().cloned()).collect();
+        let cols = Self::COLUMNS.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>();
+        let started = Instant::now();
+        if creating {
+            let placeholders = vec!["?"; cols.len()].join(", ");
+            let sql = format!("INSERT INTO \"{}\" ({}) VALUES ({placeholders}) RETURNING \"id\"", Self::TABLE, cols.join(", "));
+            let id: i64 = with_connection(|c| Ok(c.query_row(&sql, rusqlite::params_from_iter(values.iter()), |r| r.get(0))?))?;
+            log_sql(&format!("{} Create", Self::MODEL_NAME), &sql, &binds, started);
+            self.set_id(id);
+        } else {
+            let sets = cols.iter().map(|c| format!("{c} = ?")).collect::<Vec<_>>().join(", ");
+            let sql = format!("UPDATE \"{}\" SET {sets} WHERE \"{}\".\"id\" = ?", Self::TABLE, Self::TABLE);
+            let mut all = values;
+            all.push(Value::Integer(self.id()));
+            with_connection(|c| Ok(c.execute(&sql, rusqlite::params_from_iter(all.iter()))?))?;
+            let mut binds = binds;
+            binds.push(("id".into(), Value::Integer(self.id())));
+            log_sql(&format!("{} Update", Self::MODEL_NAME), &sql, &binds, started);
+        }
+        Ok(())
+    }
+
+    /// `post.update(post_params)`
+    fn update(&mut self, attributes: &Params) -> Result<()> {
+        self.assign_attributes(attributes);
+        self.save()
+    }
+
+    /// `post.destroy`
+    fn destroy(&self) -> Result<()> {
+        let sql = format!("DELETE FROM \"{}\" WHERE \"{}\".\"id\" = ?", Self::TABLE, Self::TABLE);
+        let started = Instant::now();
+        with_connection(|c| Ok(c.execute(&sql, [self.id()])?))?;
+        log_sql(&format!("{} Destroy", Self::MODEL_NAME), &sql, &[("id".into(), Value::Integer(self.id()))], started);
+        Ok(())
+    }
+
+    fn reload(&self) -> Result<Self> {
+        Self::find(self.id())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Relation
+// ---------------------------------------------------------------------------
+
+/// A lazy, chainable query: `Post::where_eq("published", true).order("created_at DESC").limit(10).load()`.
+pub struct Relation<M> {
+    wheres: Vec<String>,
+    binds: Vec<(String, Value)>,
+    order: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+    _model: PhantomData<M>,
+}
+
+impl<M: Model> Relation<M> {
+    pub fn new() -> Self {
+        Self { wheres: vec![], binds: vec![], order: None, limit: None, offset: None, _model: PhantomData }
+    }
+
+    pub fn where_(mut self, condition: &str, binds: &[&dyn ToSql]) -> Self {
+        self.wheres.push(format!("({condition})"));
+        self.binds.extend(binds.iter().map(|b| ("?".to_string(), to_value(*b))));
+        self
+    }
+
+    pub fn where_eq(mut self, column: &str, value: impl ToSql) -> Self {
+        self.wheres.push(format!("\"{}\".\"{column}\" = ?", M::TABLE));
+        self.binds.push((column.to_string(), to_value(&value)));
+        self
+    }
+
+    pub fn order(mut self, order: &str) -> Self {
+        self.order = Some(order.to_string());
+        self
+    }
+
+    pub fn limit(mut self, n: i64) -> Self {
+        self.limit = Some(n);
+        self
+    }
+
+    pub fn offset(mut self, n: i64) -> Self {
+        self.offset = Some(n);
+        self
+    }
+
+    fn where_sql(&self) -> String {
+        if self.wheres.is_empty() { String::new() } else { format!(" WHERE {}", self.wheres.join(" AND ")) }
+    }
+
+    pub fn to_sql(&self) -> String {
+        let mut sql = format!("SELECT \"{0}\".* FROM \"{0}\"{1}", M::TABLE, self.where_sql());
+        if let Some(o) = &self.order {
+            sql.push_str(&format!(" ORDER BY {o}"));
+        }
+        if let Some(l) = self.limit {
+            sql.push_str(&format!(" LIMIT {l}"));
+        }
+        if let Some(o) = self.offset {
+            sql.push_str(&format!(" OFFSET {o}"));
+        }
+        sql
+    }
+
+    pub fn load(self) -> Result<Vec<M>> {
+        let sql = self.to_sql();
+        let started = Instant::now();
+        let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
+        let rows = with_connection(|c| {
+            let mut stmt = c.prepare_cached(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| M::from_row(r))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<M>>>()?)
+        })?;
+        log_sql(&format!("{} Load", M::MODEL_NAME), &sql, &self.binds, started);
+        Ok(rows)
+    }
+
+    pub fn first(self) -> Result<Option<M>> {
+        let rel = if self.limit.is_none() { self.limit(1) } else { self };
+        Ok(rel.load()?.into_iter().next())
+    }
+
+    pub fn count(self) -> Result<i64> {
+        let sql = format!("SELECT COUNT(*) FROM \"{}\"{}", M::TABLE, self.where_sql());
+        let started = Instant::now();
+        let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
+        let n = with_connection(|c| Ok(c.query_row(&sql, rusqlite::params_from_iter(values.iter()), |r| r.get(0))?))?;
+        log_sql(&format!("{} Count", M::MODEL_NAME), &sql, &self.binds, started);
+        Ok(n)
+    }
+
+    pub fn exists(self) -> Result<bool> {
+        Ok(self.limit(1).count()? > 0)
+    }
+}
+
+impl<M: Model> Default for Relation<M> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation errors
+// ---------------------------------------------------------------------------
+
+/// `ActiveModel::Errors`. In templates it exposes `count`, `full_messages`
+/// and `messages` (a map of attribute -> list of messages).
+#[derive(Clone, Debug, Default)]
+pub struct Errors {
+    entries: Vec<(String, String)>,
+}
+
+impl Errors {
+    pub fn add(&mut self, attribute: &str, message: impl Into<String>) {
+        self.entries.push((attribute.to_string(), message.into()));
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn any(&self) -> bool {
+        !self.is_empty()
+    }
+
+    pub fn count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Messages for one attribute: `post.errors[:title]`.
+    pub fn on(&self, attribute: &str) -> Vec<&str> {
+        self.entries.iter().filter(|(a, _)| a == attribute).map(|(_, m)| m.as_str()).collect()
+    }
+
+    pub fn full_messages(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .map(|(attr, msg)| if attr == "base" { msg.clone() } else { format!("{} {msg}", humanize(attr)) })
+            .collect()
+    }
+
+    /// `validates :title, presence: true`
+    pub fn validates_presence_of(&mut self, attribute: &str, value: &impl Blank) {
+        if value.is_blank() {
+            self.add(attribute, "can't be blank");
+        }
+    }
+
+    /// `validates :title, length: { minimum:, maximum: }`
+    pub fn validates_length_of(&mut self, attribute: &str, value: &str, minimum: Option<usize>, maximum: Option<usize>) {
+        let len = value.chars().count();
+        if let Some(min) = minimum.filter(|min| len < *min) {
+            self.add(attribute, format!("is too short (minimum is {min} characters)"));
+        }
+        if let Some(max) = maximum.filter(|max| len > *max) {
+            self.add(attribute, format!("is too long (maximum is {max} characters)"));
+        }
+    }
+
+    /// `validates :email, format: { with: ... }`, as a predicate.
+    pub fn validates_format_of(&mut self, attribute: &str, valid: bool) {
+        if !valid {
+            self.add(attribute, "is invalid");
+        }
+    }
+
+    /// `validates :slug, uniqueness: true`
+    pub fn validates_uniqueness_of<M: Model>(&mut self, record: &M, attribute: &str, value: impl ToSql) {
+        let rel = M::where_eq(attribute, value).where_("id != ?", &[&record.id()]);
+        if rel.exists().unwrap_or(false) {
+            self.add(attribute, "has already been taken");
+        }
+    }
+}
+
+impl Serialize for Errors {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut messages: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (a, m) in &self.entries {
+            messages.entry(a.as_str()).or_default().push(m.as_str());
+        }
+        let mut s = serializer.serialize_struct("Errors", 4)?;
+        s.serialize_field("count", &self.count())?;
+        s.serialize_field("any", &self.any())?;
+        s.serialize_field("full_messages", &self.full_messages())?;
+        s.serialize_field("messages", &messages)?;
+        s.end()
+    }
+}
+
+/// `Object#blank?`
+pub trait Blank {
+    fn is_blank(&self) -> bool;
+}
+
+impl Blank for str {
+    fn is_blank(&self) -> bool {
+        self.trim().is_empty()
+    }
+}
+
+impl Blank for String {
+    fn is_blank(&self) -> bool {
+        self.as_str().is_blank()
+    }
+}
+
+impl<T: Blank> Blank for Option<T> {
+    fn is_blank(&self) -> bool {
+        self.as_ref().is_none_or(Blank::is_blank)
+    }
+}
+
+impl<T> Blank for Vec<T> {
+    fn is_blank(&self) -> bool {
+        self.is_empty()
+    }
+}
+
+/// `"created_at".humanize` -> `"Created at"`, `"author_id"` -> `"Author"`.
+pub fn humanize(attribute: &str) -> String {
+    let base = attribute.strip_suffix("_id").unwrap_or(attribute).replace('_', " ");
+    let mut chars = base.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}

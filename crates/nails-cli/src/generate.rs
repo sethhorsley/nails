@@ -1,0 +1,281 @@
+//! `nails generate scaffold|model|migration|controller`
+
+use std::path::Path;
+
+use crate::templates::scaffold as t;
+use crate::{append_line, create_file};
+
+const USAGE: &str = "Usage: nails generate GENERATOR [args]
+
+Generators:
+  scaffold   NAME [field:type ...]   Model, migration, controller, views and routes
+  model      NAME [field:type ...]   Model and migration
+  migration  NAME [field:type ...]   Migration (CreateXs, AddXToYs, RemoveXFromYs)
+  controller NAME [action ...]       Controller, views and GET routes
+
+Field types: string text integer float decimal boolean date datetime references";
+
+pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
+    let (Some(kind), Some(name)) = (args.first(), args.get(1)) else {
+        return Err(USAGE.into());
+    };
+    let rest = &args[2..];
+    match kind.as_str() {
+        "scaffold" => scaffold(root, name, rest),
+        "model" => model(root, name, rest),
+        "migration" => migration(root, name, rest),
+        "controller" => controller(root, name, rest),
+        other => Err(format!("Could not find generator '{other}'.\n\n{USAGE}")),
+    }
+}
+
+/// Every inflection of a model name a template needs.
+struct Names {
+    class: String,
+    singular: String,
+    plural: String,
+    plural_class: String,
+    human: String,
+    human_plural: String,
+}
+
+impl Names {
+    fn new(name: &str) -> Self {
+        let singular = cruet::to_singular(&cruet::to_snake_case(name));
+        let plural = cruet::to_plural(&singular);
+        Self {
+            class: cruet::to_pascal_case(&singular),
+            plural_class: cruet::to_pascal_case(&plural),
+            human: cruet::to_sentence_case(&singular),
+            human_plural: cruet::to_sentence_case(&plural),
+            singular,
+            plural,
+        }
+    }
+
+    fn fill(&self, template: &str) -> String {
+        template
+            .replace("__PLURAL_CLASS__", &self.plural_class)
+            .replace("__CLASS__", &self.class)
+            .replace("__HUMAN_PLURAL_LOWER__", &self.human_plural.to_lowercase())
+            .replace("__HUMAN_PLURAL__", &self.human_plural)
+            .replace("__HUMAN_LOWER__", &self.human.to_lowercase())
+            .replace("__HUMAN__", &self.human)
+            .replace("__PLURAL__", &self.plural)
+            .replace("__SINGULAR__", &self.singular)
+    }
+}
+
+struct Field {
+    name: String,
+    kind: String,
+}
+
+impl Field {
+    fn parse(args: &[String]) -> Result<Vec<Field>, String> {
+        args.iter()
+            .map(|a| {
+                let mut parts = a.split(':');
+                let name = cruet::to_snake_case(parts.next().unwrap_or_default());
+                let kind = parts.next().unwrap_or("string").to_string();
+                let known = ["string", "text", "integer", "float", "decimal", "boolean", "date", "datetime", "timestamp", "references", "belongs_to"];
+                if !known.contains(&kind.as_str()) {
+                    return Err(format!("Could not generate field '{name}' with unknown type '{kind}'."));
+                }
+                Ok(Field { name, kind })
+            })
+            .collect()
+    }
+
+    fn is_reference(&self) -> bool {
+        self.kind == "references" || self.kind == "belongs_to"
+    }
+
+    fn column(&self) -> String {
+        if self.is_reference() { format!("{}_id", self.name) } else { self.name.clone() }
+    }
+
+    fn rust_type(&self) -> &'static str {
+        match self.kind.as_str() {
+            "integer" | "references" | "belongs_to" => "i64",
+            "float" | "decimal" => "f64",
+            "boolean" => "bool",
+            "date" => "Option<Date>",
+            "datetime" | "timestamp" => "Option<DateTime>",
+            _ => "String",
+        }
+    }
+
+    fn migration_line(&self) -> String {
+        match self.kind.as_str() {
+            "references" | "belongs_to" => format!("        t.references({:?});\n", self.name),
+            "timestamp" => format!("        t.datetime({:?});\n", self.name),
+            k => format!("        t.{k}({:?});\n", self.name),
+        }
+    }
+
+    fn form_helper(&self) -> &'static str {
+        match self.kind.as_str() {
+            "text" => "text_area",
+            "integer" | "float" | "decimal" => "number_field",
+            "boolean" => "check_box",
+            "date" => "date_field",
+            "datetime" | "timestamp" => "datetime_field",
+            _ => "text_field",
+        }
+    }
+}
+
+fn timestamp(root: &Path) -> String {
+    let mut ts: u64 = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string().parse().unwrap();
+    // Two migrations generated in the same second still get distinct versions.
+    let taken = |v: u64| std::fs::read_dir(root.join("db/migrate")).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with(&v.to_string()));
+    while taken(ts) {
+        ts += 1;
+    }
+    ts.to_string()
+}
+
+/// Rewrites `db/migrate/mod.rs` from the migration files on disk.
+fn regenerate_migrations_mod(root: &Path) -> Result<(), String> {
+    let mut files: Vec<String> = std::fs::read_dir(root.join("db/migrate"))
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|f| f.ends_with(".rs") && f != "mod.rs" && f.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        .collect();
+    files.sort();
+    let mut mods = String::new();
+    let mut list = String::new();
+    for f in &files {
+        let stem = f.trim_end_matches(".rs");
+        let (version, name) = stem.split_once('_').unwrap_or((stem, stem));
+        mods.push_str(&format!("#[path = \"{f}\"]\nmod m{stem};\n"));
+        list.push_str(&format!("        Migration::new(\"{version}\", \"{}\", m{stem}::change),\n", cruet::to_pascal_case(name)));
+    }
+    let body = format!(
+        "// This file is regenerated by `nails generate`. It lists every migration in\n// db/migrate in version order.\nuse nails::Migration;\n\n{mods}\npub fn all() -> Vec<Migration> {{\n    vec![\n{list}    ]\n}}\n"
+    );
+    std::fs::write(root.join("db/migrate/mod.rs"), body).map_err(|e| e.to_string())
+}
+
+fn write_migration(root: &Path, file_name: &str, body: &str) -> Result<(), String> {
+    let rel = format!("db/migrate/{}_{file_name}.rs", timestamp(root));
+    create_file(root, &rel, &t::MIGRATION.replace("__BODY__", body))?;
+    regenerate_migrations_mod(root)
+}
+
+fn add_route(root: &Path, line: &str) -> Result<(), String> {
+    let path = root.join("config/routes.rs");
+    let routes = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    if routes.contains(line.trim()) {
+        return Ok(());
+    }
+    let anchor = "pub fn draw(r: &mut Routes) {";
+    let at = routes.find(anchor).ok_or("config/routes.rs has no `pub fn draw(r: &mut Routes) {`")? + anchor.len();
+    let updated = format!("{}\n{line}{}", &routes[..at], &routes[at..]);
+    std::fs::write(&path, updated).map_err(|e| e.to_string())?;
+    println!("       \x1b[1;32mroute\x1b[0m  {}", line.trim());
+    Ok(())
+}
+
+fn model(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
+    let n = Names::new(name);
+    let fields = Field::parse(args)?;
+    println!("      \x1b[1;32minvoke\x1b[0m  active_record");
+    let mut body = format!("    m.create_table({:?}, |t| {{\n", n.plural);
+    for f in &fields {
+        body.push_str(&f.migration_line());
+    }
+    body.push_str("        t.timestamps();\n    });\n");
+    write_migration(root, &format!("create_{}", n.plural), &body)?;
+
+    let struct_fields: String = fields.iter().map(|f| format!("    pub {}: {},\n", f.column(), f.rust_type())).collect();
+    create_file(root, &format!("app/models/{}.rs", n.singular), &n.fill(t::MODEL).replace("__FIELDS__", &struct_fields))?;
+    append_line(root, "app/models/mod.rs", &format!("pub mod {};", n.singular))?;
+    append_line(root, "app/models/mod.rs", &format!("pub use {}::{};", n.singular, n.class))
+}
+
+fn scaffold(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
+    let n = Names::new(name);
+    let fields = Field::parse(args)?;
+    model(root, name, args)?;
+
+    println!("      \x1b[1;32minvoke\x1b[0m  resource_route");
+    add_route(root, &format!("    r.resources::<{}Controller>({:?});", n.plural_class, n.plural))?;
+
+    println!("      \x1b[1;32minvoke\x1b[0m  scaffold_controller");
+    let permit = fields.iter().map(|f| format!("{:?}", f.column())).collect::<Vec<_>>().join(", ");
+    let controller_file = format!("{}_controller", n.plural);
+    create_file(root, &format!("app/controllers/{controller_file}.rs"), &n.fill(t::CONTROLLER).replace("__PERMIT__", &permit))?;
+    append_line(root, "app/controllers/mod.rs", &format!("pub mod {controller_file};"))?;
+    append_line(root, "app/controllers/mod.rs", &format!("pub use {controller_file}::{}Controller;", n.plural_class))?;
+
+    let attributes: String = fields
+        .iter()
+        .map(|f| {
+            // Optional dates render blank instead of `none`.
+            let value = format!("{}.{}", n.singular, f.column());
+            let shown = match f.rust_type() {
+                "bool" => format!("\"true\" if {value} else \"false\""),
+                t if t.starts_with("Option") => format!("{value} or \"\""),
+                _ => value,
+            };
+            format!("  <div>\n    <strong>{}:</strong>\n    {{{{ {shown} }}}}\n  </div>\n\n", cruet::to_sentence_case(&f.name))
+        })
+        .collect();
+    let form_fields: String = fields
+        .iter()
+        .map(|f| format!("  <div>\n    {{{{ label({:?}, style=\"display: block\") }}}}\n    {{{{ {}({:?}) }}}}\n  </div>\n\n", f.column(), f.form_helper(), f.column()))
+        .collect();
+
+    let views = format!("app/views/{}", n.plural);
+    create_file(root, &format!("{views}/index.html.jinja"), &n.fill(t::INDEX))?;
+    create_file(root, &format!("{views}/edit.html.jinja"), &n.fill(t::EDIT))?;
+    create_file(root, &format!("{views}/show.html.jinja"), &n.fill(t::SHOW))?;
+    create_file(root, &format!("{views}/new.html.jinja"), &n.fill(t::NEW))?;
+    create_file(root, &format!("{views}/_form.html.jinja"), &n.fill(t::FORM).replace("__FIELDS__", &form_fields))?;
+    create_file(root, &format!("{views}/_{}.html.jinja", n.singular), &n.fill(t::PARTIAL).replace("__ATTRIBUTES__", &format!("{}\n", attributes.trim_end())))?;
+    Ok(())
+}
+
+fn migration(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
+    let fields = Field::parse(args)?;
+    let snake = cruet::to_snake_case(name);
+    let body = if let Some(table) = snake.strip_prefix("create_") {
+        let mut b = format!("    m.create_table({table:?}, |t| {{\n");
+        fields.iter().for_each(|f| b.push_str(&f.migration_line()));
+        b.push_str("        t.timestamps();\n    });\n");
+        b
+    } else if let Some((_, table)) = snake.strip_prefix("add_").and_then(|s| s.rsplit_once("_to_")) {
+        fields.iter().map(|f| format!("    m.add_column({table:?}, {:?}, {:?});\n", f.column(), f.kind)).collect()
+    } else if let Some((_, table)) = snake.strip_prefix("remove_").and_then(|s| s.rsplit_once("_from_")) {
+        fields.iter().map(|f| format!("    m.remove_column({table:?}, {:?}, Some({:?}));\n", f.column(), f.kind)).collect()
+    } else {
+        "    // m.add_column(\"posts\", \"published\", \"boolean\");\n".to_string()
+    };
+    write_migration(root, &snake, &body)
+}
+
+fn controller(root: &Path, name: &str, actions: &[String]) -> Result<(), String> {
+    let snake = cruet::to_snake_case(name.trim_end_matches("Controller"));
+    let class = cruet::to_pascal_case(&snake);
+    let file = format!("{snake}_controller");
+    let mut fns = String::new();
+    for action in actions {
+        fns.push_str(&format!("    // GET /{snake}/{action}\n    pub fn {action}(c: &mut Ctx) -> Result<Response> {{\n        c.render(context! {{}})\n    }}\n\n"));
+    }
+    let body = t::PLAIN_CONTROLLER.replace("__PLURAL_CLASS__", &class).replace("__ACTIONS__", &format!("{}\n", fns.trim_end()));
+    create_file(root, &format!("app/controllers/{file}.rs"), &body)?;
+    append_line(root, "app/controllers/mod.rs", &format!("pub mod {file};"))?;
+    append_line(root, "app/controllers/mod.rs", &format!("pub use {file}::{class}Controller;"))?;
+    for action in actions {
+        add_route(root, &format!("    r.get(\"/{snake}/{action}\", {class}Controller::{action});"))?;
+        create_file(
+            root,
+            &format!("app/views/{snake}/{action}.html.jinja"),
+            &format!("<h1>{class}#{action}</h1>\n<p>Find me in app/views/{snake}/{action}.html.jinja</p>\n"),
+        )?;
+    }
+    Ok(())
+}

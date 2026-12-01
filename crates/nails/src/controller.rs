@@ -1,0 +1,216 @@
+//! ActionController: the `Controller` trait for RESTful actions, the per-request
+//! `Ctx` (params, session, flash, rendering, redirects), and `Response`.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use minijinja::Value;
+use serde::Serialize;
+
+use crate::app::AppState;
+use crate::error::{Error, Result};
+use crate::params::Params;
+use crate::record::ToParam;
+use crate::session::Session;
+
+/// The seven RESTful actions `resources` routes to. Any action you don't
+/// define responds with `AbstractController::ActionNotFound` (404).
+pub trait Controller: 'static {
+    fn index(c: &mut Ctx) -> Result<Response> {
+        missing(c)
+    }
+    fn show(c: &mut Ctx) -> Result<Response> {
+        missing(c)
+    }
+    fn new(c: &mut Ctx) -> Result<Response> {
+        missing(c)
+    }
+    fn edit(c: &mut Ctx) -> Result<Response> {
+        missing(c)
+    }
+    fn create(c: &mut Ctx) -> Result<Response> {
+        missing(c)
+    }
+    fn update(c: &mut Ctx) -> Result<Response> {
+        missing(c)
+    }
+    fn destroy(c: &mut Ctx) -> Result<Response> {
+        missing(c)
+    }
+}
+
+fn missing(c: &Ctx) -> Result<Response> {
+    Err(Error::ActionNotFound(format!("The action '{}' could not be found for {}", c.action_name, c.controller_class)))
+}
+
+#[derive(Clone, Debug)]
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn new(status: u16, content_type: &str, body: impl Into<Vec<u8>>) -> Self {
+        Self { status, headers: vec![("content-type".into(), content_type.into())], body: body.into() }
+    }
+
+    pub fn html(status: u16, body: impl Into<Vec<u8>>) -> Self {
+        Self::new(status, "text/html; charset=utf-8", body)
+    }
+
+    pub fn text(status: u16, body: impl Into<Vec<u8>>) -> Self {
+        Self::new(status, "text/plain; charset=utf-8", body)
+    }
+
+    pub fn json<T: Serialize>(status: u16, value: &T) -> Result<Self> {
+        let body = serde_json::to_vec(value).map_err(|e| Error::Other(e.to_string()))?;
+        Ok(Self::new(status, "application/json; charset=utf-8", body))
+    }
+
+    pub fn redirect(location: &str, status: u16) -> Self {
+        let body = format!("<html><body>You are being <a href=\"{}\">redirected</a>.</body></html>", crate::view::h(location));
+        Self::html(status, body).header("location", location)
+    }
+
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_ascii_lowercase(), value.to_string()));
+        self
+    }
+}
+
+/// The request as the controller sees it.
+#[derive(Clone, Debug, Default)]
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub query_string: String,
+    pub headers: Vec<(String, String)>,
+    pub remote_ip: String,
+}
+
+impl Request {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+
+    pub fn is_get(&self) -> bool {
+        self.method == "GET" || self.method == "HEAD"
+    }
+}
+
+/// Everything an action needs: what `self` gives you inside a Rails controller.
+pub struct Ctx {
+    pub request: Request,
+    pub(crate) params: Params,
+    pub session: Session,
+    /// Flash messages that arrived with this request (`flash[:notice]`).
+    pub(crate) flash_now: BTreeMap<String, String>,
+    /// Flash messages to show on the next request.
+    pub(crate) flash_next: BTreeMap<String, String>,
+    /// `posts`
+    pub controller_name: String,
+    /// `PostsController`
+    pub controller_class: String,
+    pub action_name: String,
+    pub(crate) app: Arc<AppState>,
+    pub(crate) log_lines: Vec<String>,
+}
+
+impl Ctx {
+    pub fn params(&self) -> &Params {
+        &self.params
+    }
+
+    pub fn env(&self) -> &str {
+        &self.app.env
+    }
+
+    /// `flash[:notice] = "..."` for the next request.
+    pub fn flash(&mut self, key: &str, message: impl Into<String>) {
+        self.flash_next.insert(key.to_string(), message.into());
+    }
+
+    /// `flash.now[:alert] = "..."` for this request's render only.
+    pub fn flash_now(&mut self, key: &str, message: impl Into<String>) {
+        self.flash_now.insert(key.to_string(), message.into());
+    }
+
+    pub fn flash_messages(&self) -> &BTreeMap<String, String> {
+        &self.flash_now
+    }
+
+    /// `posts_path` is `c.path("posts")`.
+    pub fn path(&self, name: &str) -> String {
+        self.path_with(name, &[])
+    }
+
+    /// `post_path(@post)` is `c.path_for("post", &post)`.
+    pub fn path_for(&self, name: &str, record: &impl ToParam) -> String {
+        self.path_with(name, &[record.to_param()])
+    }
+
+    pub fn path_with(&self, name: &str, args: &[String]) -> String {
+        self.app.routes.path(name, args).unwrap_or_else(|| panic!("undefined route helper `{name}_path`"))
+    }
+
+    /// Implicit render: `app/views/{controller}/{action}.html.jinja` in the
+    /// application layout.
+    pub fn render(&mut self, locals: Value) -> Result<Response> {
+        let action = self.action_name.clone();
+        self.render_status(&action, 200, locals)
+    }
+
+    /// `render :new, status: :unprocessable_entity`
+    pub fn render_status(&mut self, action: &str, status: u16, locals: Value) -> Result<Response> {
+        let template = if action.contains('/') { action.to_string() } else { format!("{}/{action}", self.controller_name) };
+        self.render_template(&template, status, locals)
+    }
+
+    /// `render template: "pages/home"`, with an explicit status.
+    pub fn render_template(&mut self, template: &str, status: u16, locals: Value) -> Result<Response> {
+        let started = Instant::now();
+        let (body, log) = crate::view::render_page(self, template, locals)?;
+        self.log_lines.extend(log);
+        self.log_lines.push(format!("  Rendered {template}.html.jinja within layouts/application (Duration: {:.1}ms)", started.elapsed().as_secs_f64() * 1000.0));
+        Ok(Response::html(status, body))
+    }
+
+    /// `render plain: "..."`
+    pub fn render_plain(&self, status: u16, body: impl Into<String>) -> Result<Response> {
+        Ok(Response::text(status, body.into()))
+    }
+
+    /// `render json: @posts`
+    pub fn render_json<T: Serialize>(&self, status: u16, value: &T) -> Result<Response> {
+        Response::json(status, value)
+    }
+
+    /// `head :no_content`
+    pub fn head(&self, status: u16) -> Result<Response> {
+        Ok(Response::text(status, ""))
+    }
+
+    /// `redirect_to posts_path` (302 Found).
+    pub fn redirect_to(&mut self, location: impl AsRef<str>) -> Result<Response> {
+        self.redirect_to_status(location, 302)
+    }
+
+    /// `redirect_to posts_path, status: :see_other`
+    pub fn redirect_to_status(&mut self, location: impl AsRef<str>, status: u16) -> Result<Response> {
+        let location = location.as_ref();
+        self.log_lines.push(format!("Redirected to http://{}{location}", self.request.header("host").unwrap_or("localhost")));
+        Ok(Response::redirect(location, status))
+    }
+
+    /// `redirect_back fallback_location: root_path`
+    pub fn redirect_back(&mut self, fallback: &str) -> Result<Response> {
+        let to = self.request.header("referer").unwrap_or(fallback).to_string();
+        self.redirect_to(to)
+    }
+
+    pub(crate) fn csrf_token(&mut self) -> String {
+        self.session.csrf_token()
+    }
+}

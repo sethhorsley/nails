@@ -1,0 +1,374 @@
+//! ActiveRecord::Migration: a reversible `change` DSL, the
+//! `schema_migrations` table, `db:migrate`, `db:rollback` and a schema dump.
+
+use std::time::Instant;
+
+use crate::error::{Error, Result};
+use crate::record::with_connection;
+
+/// One entry in `db/migrate/mod.rs`.
+#[derive(Clone)]
+pub struct Migration {
+    pub version: &'static str,
+    pub name: &'static str,
+    pub change: fn(&mut Schema),
+}
+
+impl Migration {
+    pub fn new(version: &'static str, name: &'static str, change: fn(&mut Schema)) -> Self {
+        Self { version, name, change }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Column {
+    pub name: String,
+    pub sql_type: &'static str,
+    pub null: bool,
+    pub default: Option<String>,
+    pub references: Option<String>,
+}
+
+impl Column {
+    fn new(name: &str, sql_type: &'static str) -> Self {
+        Self { name: name.to_string(), sql_type, null: true, default: None, references: None }
+    }
+
+    /// `null: false`
+    pub fn not_null(&mut self) -> &mut Self {
+        self.null = false;
+        self
+    }
+
+    /// `default: ...`, given as a SQL literal: `.default("0")`, `.default("'draft'")`.
+    pub fn default(&mut self, sql_literal: &str) -> &mut Self {
+        self.default = Some(sql_literal.to_string());
+        self
+    }
+
+    fn to_sql(&self) -> String {
+        let mut sql = format!("\"{}\" {}", self.name, self.sql_type);
+        if !self.null {
+            sql.push_str(" NOT NULL");
+        }
+        if let Some(d) = &self.default {
+            sql.push_str(&format!(" DEFAULT {d}"));
+        }
+        if let Some(table) = &self.references {
+            sql.push_str(&format!(" REFERENCES \"{table}\" (\"id\")"));
+        }
+        sql
+    }
+}
+
+/// The block passed to `create_table`.
+#[derive(Default)]
+pub struct Table {
+    columns: Vec<Column>,
+    indexes: Vec<(Vec<String>, bool)>,
+}
+
+macro_rules! column_types {
+    ($($method:ident => $sql:literal),* $(,)?) => {$(
+        pub fn $method(&mut self, name: &str) -> &mut Column {
+            self.columns.push(Column::new(name, $sql));
+            self.columns.last_mut().unwrap()
+        }
+    )*};
+}
+
+impl Table {
+    column_types! {
+        string => "varchar",
+        text => "text",
+        integer => "integer",
+        bigint => "bigint",
+        float => "float",
+        decimal => "decimal",
+        boolean => "boolean",
+        date => "date",
+        datetime => "datetime(6)",
+        time => "time",
+        binary => "blob",
+        json => "json",
+    }
+
+    /// `t.timestamps`
+    pub fn timestamps(&mut self) {
+        self.datetime("created_at").not_null();
+        self.datetime("updated_at").not_null();
+    }
+
+    /// `t.references :user, null: false, foreign_key: true`
+    pub fn references(&mut self, name: &str) -> &mut Column {
+        let table = cruet::to_plural(name);
+        let column = format!("{name}_id");
+        self.indexes.push((vec![column.clone()], false));
+        self.columns.push(Column { references: Some(table), null: false, ..Column::new(&column, "integer") });
+        self.columns.last_mut().unwrap()
+    }
+
+    pub fn index(&mut self, columns: &[&str], unique: bool) {
+        self.indexes.push((columns.iter().map(|c| c.to_string()).collect(), unique));
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Op {
+    CreateTable { name: String, columns: Vec<Column>, indexes: Vec<(Vec<String>, bool)> },
+    DropTable { name: String },
+    AddColumn { table: String, column: Column },
+    RemoveColumn { table: String, column: String, definition: Option<Column> },
+    RenameColumn { table: String, from: String, to: String },
+    AddIndex { table: String, columns: Vec<String>, unique: bool },
+    RemoveIndex { table: String, columns: Vec<String> },
+    Execute { up: String, down: Option<String> },
+}
+
+/// What a migration's `change` function receives. Operations are recorded,
+/// then replayed forwards for `db:migrate` or inverted for `db:rollback`.
+#[derive(Default)]
+pub struct Schema {
+    ops: Vec<Op>,
+}
+
+impl Schema {
+    pub fn create_table(&mut self, name: &str, f: impl FnOnce(&mut Table)) {
+        let mut t = Table::default();
+        f(&mut t);
+        self.ops.push(Op::CreateTable { name: name.into(), columns: t.columns, indexes: t.indexes });
+    }
+
+    pub fn drop_table(&mut self, name: &str) {
+        self.ops.push(Op::DropTable { name: name.into() });
+    }
+
+    /// `add_column :posts, :published, :boolean`; configure with the closure.
+    pub fn add_column(&mut self, table: &str, name: &str, kind: &str) {
+        let mut t = Table::default();
+        add_typed(&mut t, name, kind);
+        let column = t.columns.remove(0);
+        self.ops.push(Op::AddColumn { table: table.into(), column });
+    }
+
+    /// Reversible when the type is given, like Rails.
+    pub fn remove_column(&mut self, table: &str, name: &str, kind: Option<&str>) {
+        let definition = kind.map(|k| {
+            let mut t = Table::default();
+            add_typed(&mut t, name, k);
+            t.columns.remove(0)
+        });
+        self.ops.push(Op::RemoveColumn { table: table.into(), column: name.into(), definition });
+    }
+
+    pub fn rename_column(&mut self, table: &str, from: &str, to: &str) {
+        self.ops.push(Op::RenameColumn { table: table.into(), from: from.into(), to: to.into() });
+    }
+
+    pub fn add_index(&mut self, table: &str, columns: &[&str], unique: bool) {
+        self.ops.push(Op::AddIndex { table: table.into(), columns: columns.iter().map(|c| c.to_string()).collect(), unique });
+    }
+
+    pub fn remove_index(&mut self, table: &str, columns: &[&str]) {
+        self.ops.push(Op::RemoveIndex { table: table.into(), columns: columns.iter().map(|c| c.to_string()).collect() });
+    }
+
+    /// Raw SQL. Pass `down` to keep the migration reversible.
+    pub fn execute(&mut self, up: &str, down: Option<&str>) {
+        self.ops.push(Op::Execute { up: up.into(), down: down.map(Into::into) });
+    }
+}
+
+fn add_typed(t: &mut Table, name: &str, kind: &str) {
+    match kind {
+        "string" => t.string(name),
+        "text" => t.text(name),
+        "integer" => t.integer(name),
+        "bigint" => t.bigint(name),
+        "float" => t.float(name),
+        "decimal" => t.decimal(name),
+        "boolean" => t.boolean(name),
+        "date" => t.date(name),
+        "datetime" | "timestamp" => t.datetime(name),
+        "time" => t.time(name),
+        "binary" => t.binary(name),
+        "json" => t.json(name),
+        "references" | "belongs_to" => t.references(name),
+        other => panic!("unknown column type `{other}` for `{name}`"),
+    };
+}
+
+fn index_name(table: &str, columns: &[String]) -> String {
+    format!("index_{table}_on_{}", columns.join("_and_"))
+}
+
+impl Op {
+    fn describe(&self) -> String {
+        match self {
+            Op::CreateTable { name, .. } => format!("create_table(:{name})"),
+            Op::DropTable { name } => format!("drop_table(:{name})"),
+            Op::AddColumn { table, column } => format!("add_column(:{table}, :{})", column.name),
+            Op::RemoveColumn { table, column, .. } => format!("remove_column(:{table}, :{column})"),
+            Op::RenameColumn { table, from, to } => format!("rename_column(:{table}, :{from}, :{to})"),
+            Op::AddIndex { table, columns, .. } => format!("add_index(:{table}, {columns:?})"),
+            Op::RemoveIndex { table, columns } => format!("remove_index(:{table}, {columns:?})"),
+            Op::Execute { up, .. } => format!("execute({up:?})"),
+        }
+    }
+
+    fn up_sql(&self) -> Vec<String> {
+        match self {
+            Op::CreateTable { name, columns, indexes } => {
+                let mut cols = vec!["\"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL".to_string()];
+                cols.extend(columns.iter().map(Column::to_sql));
+                let mut sql = vec![format!("CREATE TABLE \"{name}\" ({})", cols.join(", "))];
+                for (columns, unique) in indexes {
+                    sql.extend(Op::AddIndex { table: name.clone(), columns: columns.clone(), unique: *unique }.up_sql());
+                }
+                sql
+            }
+            Op::DropTable { name } => vec![format!("DROP TABLE \"{name}\"")],
+            Op::AddColumn { table, column } => vec![format!("ALTER TABLE \"{table}\" ADD \"{}\" {}", column.name, column.to_sql().split_once(' ').unwrap().1)],
+            Op::RemoveColumn { table, column, .. } => vec![format!("ALTER TABLE \"{table}\" DROP COLUMN \"{column}\"")],
+            Op::RenameColumn { table, from, to } => vec![format!("ALTER TABLE \"{table}\" RENAME COLUMN \"{from}\" TO \"{to}\"")],
+            Op::AddIndex { table, columns, unique } => {
+                let cols = columns.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
+                let kind = if *unique { "UNIQUE INDEX" } else { "INDEX" };
+                vec![format!("CREATE {kind} \"{}\" ON \"{table}\" ({cols})", index_name(table, columns))]
+            }
+            Op::RemoveIndex { table, columns } => vec![format!("DROP INDEX \"{}\"", index_name(table, columns))],
+            Op::Execute { up, .. } => vec![up.clone()],
+        }
+    }
+
+    /// The inverse operation, or None when irreversible.
+    fn invert(&self) -> Option<Op> {
+        Some(match self {
+            Op::CreateTable { name, .. } => Op::DropTable { name: name.clone() },
+            Op::DropTable { .. } => return None,
+            Op::AddColumn { table, column } => Op::RemoveColumn { table: table.clone(), column: column.name.clone(), definition: None },
+            Op::RemoveColumn { table, definition, .. } => Op::AddColumn { table: table.clone(), column: definition.clone()? },
+            Op::RenameColumn { table, from, to } => Op::RenameColumn { table: table.clone(), from: to.clone(), to: from.clone() },
+            Op::AddIndex { table, columns, .. } => Op::RemoveIndex { table: table.clone(), columns: columns.clone() },
+            Op::RemoveIndex { .. } => return None,
+            Op::Execute { down, .. } => Op::Execute { up: down.clone()?, down: None },
+        })
+    }
+}
+
+fn ensure_schema_migrations() -> Result<()> {
+    with_connection(|c| {
+        c.execute_batch("CREATE TABLE IF NOT EXISTS \"schema_migrations\" (\"version\" varchar NOT NULL PRIMARY KEY)")?;
+        Ok(())
+    })
+}
+
+pub fn applied_versions() -> Result<Vec<String>> {
+    ensure_schema_migrations()?;
+    with_connection(|c| {
+        let mut stmt = c.prepare("SELECT version FROM schema_migrations ORDER BY version")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+    })
+}
+
+fn banner(text: String) {
+    let pad = 79usize.saturating_sub(text.len() + 1);
+    println!("{text} {}", "=".repeat(pad));
+}
+
+fn run(migration: &Migration, direction_up: bool) -> Result<()> {
+    let mut schema = Schema::default();
+    (migration.change)(&mut schema);
+    let ops: Vec<Op> = if direction_up {
+        schema.ops
+    } else {
+        schema
+            .ops
+            .iter()
+            .rev()
+            .map(|op| op.invert().ok_or_else(|| Error::Other(format!("ActiveRecord::IrreversibleMigration: {} cannot be reverted automatically", op.describe()))))
+            .collect::<Result<_>>()?
+    };
+    let label = if direction_up { ("migrating", "migrated") } else { ("reverting", "reverted") };
+    banner(format!("== {} {}: {}", migration.version, migration.name, label.0));
+    let started = Instant::now();
+    crate::record::transaction(|| {
+        for op in &ops {
+            println!("-- {}", op.describe());
+            let t = Instant::now();
+            for sql in op.up_sql() {
+                with_connection(|c| Ok(c.execute_batch(&sql)?))?;
+            }
+            println!("   -> {:.4}s", t.elapsed().as_secs_f64());
+        }
+        with_connection(|c| {
+            if direction_up {
+                c.execute("INSERT INTO schema_migrations (version) VALUES (?)", [migration.version])?;
+            } else {
+                c.execute("DELETE FROM schema_migrations WHERE version = ?", [migration.version])?;
+            }
+            Ok(())
+        })
+    })?;
+    banner(format!("== {} {}: {} ({:.4}s)", migration.version, migration.name, label.1, started.elapsed().as_secs_f64()));
+    println!();
+    Ok(())
+}
+
+/// `bin/rails db:migrate`
+pub fn migrate(migrations: &[Migration]) -> Result<()> {
+    let applied = applied_versions()?;
+    let mut pending: Vec<&Migration> = migrations.iter().filter(|m| !applied.iter().any(|v| v == m.version)).collect();
+    pending.sort_by_key(|m| m.version);
+    for m in pending {
+        run(m, true)?;
+    }
+    Ok(())
+}
+
+/// `bin/rails db:rollback STEP=n`
+pub fn rollback(migrations: &[Migration], steps: usize) -> Result<()> {
+    let applied = applied_versions()?;
+    for version in applied.iter().rev().take(steps) {
+        let m = migrations.iter().find(|m| m.version == version).ok_or_else(|| Error::Other(format!("No migration with version {version}")))?;
+        run(m, false)?;
+    }
+    Ok(())
+}
+
+/// `bin/rails db:migrate:status`
+pub fn status(migrations: &[Migration]) -> Result<()> {
+    let applied = applied_versions()?;
+    println!("\ndatabase: {}\n", crate::record::database_path().map(|p| p.display().to_string()).unwrap_or_default());
+    println!(" Status   Migration ID    Migration Name");
+    println!("--------------------------------------------------");
+    let mut sorted: Vec<&Migration> = migrations.iter().collect();
+    sorted.sort_by_key(|m| m.version);
+    for m in sorted {
+        let s = if applied.iter().any(|v| v == m.version) { "  up  " } else { " down " };
+        println!(" {s}    {}  {}", m.version, cruet::to_sentence_case(m.name));
+    }
+    println!();
+    Ok(())
+}
+
+/// Writes `db/schema.sql`, the Nails equivalent of `db/schema.rb`.
+pub fn dump_schema(path: &std::path::Path) -> Result<()> {
+    let (tables, version) = with_connection(|c| {
+        let mut stmt = c.prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, name")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let version: Option<String> = c.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0)).unwrap_or(None);
+        Ok((rows, version))
+    })?;
+    let mut out = String::from(
+        "-- This file is auto-generated from the current state of the database. Instead\n-- of editing this file, please use the migrations feature of Nails to\n-- incrementally modify your database, and then regenerate this schema definition.\n--\n",
+    );
+    out.push_str(&format!("-- Schema version: {}\n\n", version.unwrap_or_else(|| "0".into())));
+    for sql in tables {
+        out.push_str(&sql);
+        out.push_str(";\n\n");
+    }
+    std::fs::write(path, out)?;
+    Ok(())
+}

@@ -1,0 +1,305 @@
+//! ActionView: templates live in `app/views/**/*.html.jinja`, render inside
+//! `layouts/application.html.jinja` via `{{ yield }}`, and get Rails' core
+//! helpers (`link_to`, `button_to`, `form_with`, route `*_path` helpers ...).
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use minijinja::value::{Kwargs, Rest};
+use minijinja::{AutoEscape, Environment, Error as TemplateError, ErrorKind, Value};
+
+use crate::controller::Ctx;
+use crate::error::Result;
+
+pub const EXTENSION: &str = "html.jinja";
+
+/// HTML-escapes a string (`ERB::Util.html_escape`).
+pub fn h(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escapes a template value unless it is already marked safe.
+fn h_value(v: &Value) -> String {
+    if v.is_safe() { v.to_string() } else { h(&v.to_string()) }
+}
+
+fn safe(s: String) -> Value {
+    Value::from_safe_string(s)
+}
+
+fn present(v: &Value) -> bool {
+    !(v.is_undefined() || v.is_none())
+}
+
+#[derive(Default)]
+struct ViewState {
+    content_for: BTreeMap<String, String>,
+    form: Option<(String, Value)>,
+}
+
+/// Renders `key="value"` pairs for every remaining keyword argument;
+/// `data_turbo_confirm` becomes `data-turbo-confirm`.
+fn html_attrs(kwargs: &Kwargs, skip: &[&str]) -> std::result::Result<String, TemplateError> {
+    let mut out = String::new();
+    for key in kwargs.args() {
+        if skip.contains(&key) {
+            continue;
+        }
+        let v: Value = kwargs.get(key)?;
+        let name = key.replace('_', "-");
+        if v.is_undefined() || v.is_none() || v == Value::from(false) {
+            continue;
+        }
+        if v == Value::from(true) {
+            out.push_str(&format!(" {name}"));
+        } else {
+            out.push_str(&format!(" {name}=\"{}\"", h(&v.to_string())));
+        }
+    }
+    Ok(out)
+}
+
+fn hidden(name: &str, value: &str) -> String {
+    format!("<input type=\"hidden\" name=\"{}\" value=\"{}\" autocomplete=\"off\">", h(name), h(value))
+}
+
+fn arg_to_param(v: &Value) -> String {
+    match v.get_attr("id") {
+        Ok(id) if present(&id) => id.to_string(),
+        _ => v.to_string(),
+    }
+}
+
+/// Builds the template environment for one request.
+fn environment(ctx: &mut Ctx, state: Arc<Mutex<ViewState>>) -> Environment<'static> {
+    let mut env = Environment::new();
+    env.set_loader(minijinja::path_loader(ctx.app.root.join("app/views")));
+    env.set_auto_escape_callback(|_| AutoEscape::Html);
+    env.set_keep_trailing_newline(true);
+
+    let token = ctx.csrf_token();
+    let app = ctx.app.clone();
+
+    // Route helpers: posts_path(), post_path(post), edit_post_path(post) ...
+    for name in app.routes.names().map(str::to_string).collect::<Vec<_>>() {
+        let app = app.clone();
+        let route = name.clone();
+        env.add_function(format!("{name}_path"), move |args: Rest<Value>| -> String {
+            let args: Vec<String> = args.iter().map(arg_to_param).collect();
+            app.routes.path(&route, &args).unwrap_or_default()
+        });
+    }
+
+    env.add_function("link_to", |text: Value, url: String, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+        let attrs = html_attrs(&kwargs, &[])?;
+        Ok(safe(format!("<a href=\"{}\"{attrs}>{}</a>", h(&url), h_value(&text))))
+    });
+
+    let t = token.clone();
+    env.add_function("button_to", move |text: Value, url: String, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+        let method: Option<String> = kwargs.get("method")?;
+        let confirm: Option<String> = kwargs.get("confirm")?;
+        let attrs = html_attrs(&kwargs, &["method", "confirm"])?;
+        let method = method.unwrap_or_else(|| "post".into()).to_lowercase();
+        let override_field = if method == "post" { String::new() } else { hidden("_method", &method) };
+        let confirm = confirm.map(|c| format!(" data-turbo-confirm=\"{}\"", h(&c))).unwrap_or_default();
+        Ok(safe(format!(
+            "<form class=\"button_to\" method=\"post\" action=\"{}\"{confirm}>{override_field}<button type=\"submit\"{attrs}>{}</button>{}</form>",
+            h(&url),
+            h_value(&text),
+            hidden("authenticity_token", &t)
+        )))
+    });
+
+    // form_with(model=post, scope="post") ... end_form()
+    let (s, t, a) = (state.clone(), token.clone(), app.clone());
+    env.add_function("form_with", move |kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+        let model: Option<Value> = kwargs.get("model")?;
+        let scope: Option<String> = kwargs.get("scope")?;
+        let url: Option<String> = kwargs.get("url")?;
+        let method: Option<String> = kwargs.get("method")?;
+        let attrs = html_attrs(&kwargs, &["model", "scope", "url", "method"])?;
+        let model = model.unwrap_or(Value::UNDEFINED);
+        let persisted = model.get_attr("id").map(|id| id.is_true()).unwrap_or(false);
+        let (url, method) = match (url, &scope) {
+            (Some(u), _) => (u, method.unwrap_or_else(|| "post".into())),
+            (None, Some(scope)) if persisted => (a.routes.path(scope, &[arg_to_param(&model)]).unwrap_or_default(), method.unwrap_or_else(|| "patch".into())),
+            (None, Some(scope)) => (a.routes.path(&cruet::to_plural(scope), &[]).unwrap_or_default(), method.unwrap_or_else(|| "post".into())),
+            (None, None) => return Err(TemplateError::new(ErrorKind::MissingArgument, "form_with needs `url` or `scope`")),
+        };
+        s.lock().unwrap().form = Some((scope.unwrap_or_default(), model));
+        let method = method.to_lowercase();
+        let override_field = if method == "post" || method == "get" { String::new() } else { hidden("_method", &method) };
+        let form_method = if method == "get" { "get" } else { "post" };
+        Ok(safe(format!(
+            "<form action=\"{}\" accept-charset=\"UTF-8\" method=\"{form_method}\"{attrs}>{override_field}{}",
+            h(&url),
+            hidden("authenticity_token", &t)
+        )))
+    });
+
+    let s = state.clone();
+    env.add_function("end_form", move || -> Value {
+        s.lock().unwrap().form = None;
+        safe("</form>".into())
+    });
+
+    // Field helpers read the scope and model set by form_with.
+    let field = |state: &Arc<Mutex<ViewState>>, name: &str| -> std::result::Result<(String, String, Value), TemplateError> {
+        let guard = state.lock().unwrap();
+        let (scope, model) = guard.form.clone().ok_or_else(|| TemplateError::new(ErrorKind::InvalidOperation, "form field helper used outside form_with"))?;
+        let value = model.get_attr(name).unwrap_or(Value::UNDEFINED);
+        let (input_name, id) = if scope.is_empty() { (name.to_string(), name.to_string()) } else { (format!("{scope}[{name}]"), format!("{scope}_{name}")) };
+        Ok((input_name, id, value))
+    };
+
+    let s = state.clone();
+    env.add_function("label", move |name: String, text: Option<String>, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+        let (_, id, _) = field(&s, &name)?;
+        let attrs = html_attrs(&kwargs, &[])?;
+        let text = text.unwrap_or_else(|| crate::record::humanize(&name));
+        Ok(safe(format!("<label for=\"{id}\"{attrs}>{}</label>", h(&text))))
+    });
+
+    for (helper, input_type) in [
+        ("text_field", "text"),
+        ("email_field", "email"),
+        ("password_field", "password"),
+        ("number_field", "number"),
+        ("date_field", "date"),
+        ("datetime_field", "datetime-local"),
+        ("hidden_field", "hidden"),
+        ("url_field", "url"),
+        ("telephone_field", "tel"),
+    ] {
+        let s = state.clone();
+        env.add_function(helper, move |name: String, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+            let (input_name, id, value) = field(&s, &name)?;
+            let attrs = html_attrs(&kwargs, &[])?;
+            let value = if input_type != "password" && present(&value) {
+                let mut v = value.to_string();
+                if input_type == "datetime-local" {
+                    v.truncate(19);
+                }
+                format!(" value=\"{}\"", h(&v))
+            } else {
+                String::new()
+            };
+            Ok(safe(format!("<input type=\"{input_type}\"{value} name=\"{}\" id=\"{id}\"{attrs}>", h(&input_name))))
+        });
+    }
+
+    let s = state.clone();
+    env.add_function("text_area", move |name: String, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+        let (input_name, id, value) = field(&s, &name)?;
+        let attrs = html_attrs(&kwargs, &[])?;
+        let value = if present(&value) { h(&value.to_string()) } else { String::new() };
+        Ok(safe(format!("<textarea name=\"{}\" id=\"{id}\"{attrs}>\n{value}</textarea>", h(&input_name))))
+    });
+
+    let s = state.clone();
+    env.add_function("check_box", move |name: String, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+        let (input_name, id, value) = field(&s, &name)?;
+        let attrs = html_attrs(&kwargs, &[])?;
+        let checked = if value.is_true() { " checked" } else { "" };
+        Ok(safe(format!(
+            "<input name=\"{0}\" type=\"hidden\" value=\"0\" autocomplete=\"off\"><input type=\"checkbox\" value=\"1\"{checked} name=\"{0}\" id=\"{id}\"{attrs}>",
+            h(&input_name)
+        )))
+    });
+
+    let s = state.clone();
+    env.add_function("submit", move |text: Option<String>, kwargs: Kwargs| -> std::result::Result<Value, TemplateError> {
+        let attrs = html_attrs(&kwargs, &[])?;
+        let text = text.unwrap_or_else(|| {
+            let guard = s.lock().unwrap();
+            match &guard.form {
+                Some((scope, model)) => {
+                    let verb = if model.get_attr("id").map(|v| v.is_true()).unwrap_or(false) { "Update" } else { "Create" };
+                    format!("{verb} {}", cruet::to_sentence_case(scope))
+                }
+                None => "Save changes".into(),
+            }
+        });
+        Ok(safe(format!("<input type=\"submit\" name=\"commit\" value=\"{0}\" data-disable-with=\"{0}\"{attrs}>", h(&text))))
+    });
+
+    let t = token.clone();
+    env.add_function("csrf_meta_tags", move || -> Value {
+        safe(format!("<meta name=\"csrf-param\" content=\"authenticity_token\">\n    <meta name=\"csrf-token\" content=\"{}\">", h(&t)))
+    });
+
+    // content_for("title", "Posts") stores; content_for("title") reads.
+    let s = state.clone();
+    env.add_function("content_for", move |name: String, value: Option<Value>| -> Value {
+        let mut guard = s.lock().unwrap();
+        match value {
+            Some(v) => {
+                guard.content_for.entry(name).or_default().push_str(&h_value(&v));
+                Value::from("")
+            }
+            None => guard.content_for.get(&name).cloned().map(safe).unwrap_or(Value::UNDEFINED),
+        }
+    });
+
+    env.add_function("pluralize", |count: i64, singular: String, plural: Option<String>| -> String {
+        let word = if count == 1 { singular } else { plural.unwrap_or_else(|| cruet::to_plural(&singular)) };
+        format!("{count} {word}")
+    });
+
+    env.add_function("simple_format", |text: String| -> Value {
+        let paragraphs: Vec<String> = text.split("\n\n").map(|p| format!("<p>{}</p>", h(p).replace('\n', "<br>\n"))).collect();
+        safe(paragraphs.join("\n\n"))
+    });
+
+    env.add_filter("truncate", |s: String, length: Option<usize>| -> String {
+        let length = length.unwrap_or(30);
+        if s.chars().count() <= length { s } else { format!("{}...", s.chars().take(length.saturating_sub(3)).collect::<String>()) }
+    });
+
+    env
+}
+
+/// Renders a template inside the application layout. Returns the HTML and
+/// the "Rendered ..." log lines for partials.
+pub(crate) fn render_page(ctx: &mut Ctx, template: &str, locals: Value) -> Result<(String, Vec<String>)> {
+    let state = Arc::new(Mutex::new(ViewState::default()));
+    let env = environment(ctx, state);
+
+    let mut vars: BTreeMap<String, Value> = BTreeMap::new();
+    vars.insert("flash".into(), Value::from_serialize(&ctx.flash_now));
+    for key in ["notice", "alert"] {
+        if let Some(message) = ctx.flash_now.get(key) {
+            vars.insert(key.into(), Value::from(message.clone()));
+        }
+    }
+    vars.insert("params".into(), Value::from_serialize(&ctx.params));
+    vars.insert("controller_name".into(), Value::from(ctx.controller_name.clone()));
+    vars.insert("action_name".into(), Value::from(ctx.action_name.clone()));
+    if let Ok(keys) = locals.try_iter() {
+        for key in keys {
+            let value = locals.get_item(&key).unwrap_or(Value::UNDEFINED);
+            vars.insert(key.to_string(), value);
+        }
+    }
+
+    let body = env.get_template(&format!("{template}.{EXTENSION}"))?.render(&vars)?;
+    let layout = format!("layouts/application.{EXTENSION}");
+    if ctx.app.root.join("app/views").join(&layout).exists() {
+        vars.insert("yield".into(), safe(body));
+        Ok((env.get_template(&layout)?.render(&vars)?, vec![]))
+    } else {
+        Ok((body, vec![]))
+    }
+}

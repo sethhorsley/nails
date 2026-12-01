@@ -1,0 +1,107 @@
+//! The `nails` command: `nails new`, `nails generate`, and everything else
+//! forwarded to the app binary (`cargo run -- <command>`), like `bin/rails`.
+
+mod generate;
+mod new;
+mod templates;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, exit};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const USAGE: &str = "Usage:
+  nails new APP_PATH                         Create a new Nails application
+
+Inside an application:
+  nails generate GENERATOR [args] (g)        scaffold, model, controller, migration
+  nails server [-p PORT] [-b IP]   (s)       Start the server
+  nails db:migrate                           Run pending migrations
+  nails db:rollback [STEP=n]                 Revert the last migration(s)
+  nails db:migrate:status                    Show migration status
+  nails db:seed | db:prepare | db:drop       Seed, set up, or drop the database
+  nails routes                               List all routes
+  nails test                                 Run the test suite (cargo test)
+  nails version (-v)                         Show the Nails version";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(command) = args.first() else {
+        println!("{USAGE}");
+        return;
+    };
+    let rest = &args[1..];
+    let result = match command.as_str() {
+        "new" => new::run(rest),
+        "generate" | "g" => app_root().and_then(|root| generate::run(&root, rest)),
+        "version" | "-v" | "--version" => {
+            println!("Nails {VERSION}");
+            Ok(())
+        }
+        "help" | "-h" | "--help" => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        "test" | "t" => app_root().map(|root| cargo(&root, &["test"], &[])),
+        "server" | "s" | "routes" => app_root().map(|root| cargo(&root, &["run", "--quiet", "--"], &args)),
+        c if c.starts_with("db:") => app_root().map(|root| cargo(&root, &["run", "--quiet", "--"], &args)),
+        other => Err(format!("Unrecognized command \"{other}\"\n\n{USAGE}")),
+    };
+    if let Err(e) = result {
+        eprintln!("{e}");
+        exit(1);
+    }
+}
+
+/// Walks up from the current directory to the app root (has `config/routes.rs`).
+fn app_root() -> Result<PathBuf, String> {
+    let mut dir = std::env::current_dir().map_err(|e| e.to_string())?;
+    loop {
+        if dir.join("config/routes.rs").exists() && dir.join("Cargo.toml").exists() {
+            return Ok(dir);
+        }
+        if !dir.pop() {
+            return Err("Not inside a Nails application. Run `nails new APP_PATH` to create one.".into());
+        }
+    }
+}
+
+/// Runs cargo in the app and exits with its status.
+fn cargo(root: &Path, cargo_args: &[&str], app_args: &[String]) {
+    let status = Command::new("cargo").args(cargo_args).args(app_args).current_dir(root).status().unwrap_or_else(|e| {
+        eprintln!("Could not run cargo: {e}");
+        exit(1)
+    });
+    exit(status.code().unwrap_or(1));
+}
+
+/// Where the `nails` crate lives, for the generated app's Cargo.toml.
+pub fn framework_path() -> PathBuf {
+    std::env::var("NAILS_PATH").map(PathBuf::from).unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../nails").canonicalize().expect("nails crate path"))
+}
+
+/// Writes a file, printing Rails' `create` line. Never overwrites.
+pub fn create_file(root: &Path, rel: &str, contents: &str) -> Result<(), String> {
+    let path = root.join(rel);
+    if path.exists() {
+        println!("      \x1b[1;34midentical\x1b[0m  {rel}");
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, contents).map_err(|e| format!("{rel}: {e}"))?;
+    println!("      \x1b[1;32mcreate\x1b[0m  {rel}");
+    Ok(())
+}
+
+/// Appends a line to a file unless it is already there.
+pub fn append_line(root: &Path, rel: &str, line: &str) -> Result<(), String> {
+    let path = root.join(rel);
+    let current = std::fs::read_to_string(&path).unwrap_or_default();
+    if current.lines().any(|l| l.trim() == line.trim()) {
+        return Ok(());
+    }
+    let sep = if current.is_empty() || current.ends_with('\n') { "" } else { "\n" };
+    std::fs::write(&path, format!("{current}{sep}{line}\n")).map_err(|e| format!("{rel}: {e}"))
+}

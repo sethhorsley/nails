@@ -1,0 +1,393 @@
+//! `Rails.application`: boot, the HTTP server, the request lifecycle and the
+//! `bin/rails` commands an app's `main` dispatches to.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::extract::{ConnectInfo, State};
+
+use crate::controller::{Ctx, Request, Response};
+use crate::error::Error;
+use crate::migration::{self, Migration};
+use crate::params::Params;
+use crate::routing::Routes;
+use crate::session::Session;
+use crate::view::h;
+
+pub struct AppState {
+    pub name: String,
+    pub root: PathBuf,
+    pub env: String,
+    pub routes: Routes,
+    secret: Vec<u8>,
+}
+
+impl AppState {
+    fn session_key(&self) -> String {
+        format!("_{}_session", self.name)
+    }
+}
+
+/// The application, configured in `src/main.rs`.
+pub struct Application {
+    name: String,
+    routes: Routes,
+    migrations: Vec<Migration>,
+    seeds: Option<fn() -> crate::Result<()>>,
+}
+
+impl Application {
+    pub fn new(name: &str) -> Self {
+        Self { name: name.to_string(), routes: Routes::new(), migrations: vec![], seeds: None }
+    }
+
+    /// `Rails.application.routes.draw do ... end`
+    pub fn routes(mut self, draw: fn(&mut Routes)) -> Self {
+        draw(&mut self.routes);
+        self
+    }
+
+    pub fn migrations(mut self, migrations: Vec<Migration>) -> Self {
+        self.migrations = migrations;
+        self
+    }
+
+    /// `db/seeds.rb`
+    pub fn seeds(mut self, seeds: fn() -> crate::Result<()>) -> Self {
+        self.seeds = Some(seeds);
+        self
+    }
+
+    /// Parses the command line, like `bin/rails`.
+    pub fn run(self) {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let root = std::env::current_dir().expect("current directory");
+        let env = std::env::var("NAILS_ENV").unwrap_or_else(|_| "development".into());
+        let db = std::env::var("DATABASE_PATH").map(PathBuf::from).unwrap_or_else(|_| root.join(format!("storage/{env}.sqlite3")));
+        crate::record::establish_connection(&db);
+
+        let command = args.first().map(String::as_str).unwrap_or("server");
+        let result = match command {
+            "server" | "s" => {
+                let port = flag(&args, &["-p", "--port"]).or_else(|| std::env::var("PORT").ok()).unwrap_or_else(|| "3000".into());
+                let bind = flag(&args, &["-b", "--binding"]).unwrap_or_else(|| "127.0.0.1".into());
+                self.serve(root, env, &bind, &port);
+                Ok(())
+            }
+            "db:migrate" => migration::migrate(&self.migrations).and_then(|_| migration::dump_schema(&root.join("db/schema.sql"))),
+            "db:rollback" => {
+                let steps = step_arg(&args);
+                migration::rollback(&self.migrations, steps).and_then(|_| migration::dump_schema(&root.join("db/schema.sql")))
+            }
+            "db:migrate:status" => migration::status(&self.migrations),
+            "db:schema:dump" => migration::dump_schema(&root.join("db/schema.sql")),
+            "db:seed" => self.seeds.map(|s| s()).unwrap_or(Ok(())),
+            "db:prepare" | "db:setup" => migration::migrate(&self.migrations)
+                .and_then(|_| migration::dump_schema(&root.join("db/schema.sql")))
+                .and_then(|_| self.seeds.map(|s| s()).unwrap_or(Ok(()))),
+            "db:drop" => {
+                for suffix in ["", "-wal", "-shm"] {
+                    let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+                }
+                println!("Dropped database '{}'", db.display());
+                Ok(())
+            }
+            "routes" => {
+                print!("{}", self.routes.table());
+                Ok(())
+            }
+            other => {
+                eprintln!("Unrecognized command \"{other}\"\n\nCommands: server, db:migrate, db:rollback, db:migrate:status, db:schema:dump, db:seed, db:prepare, db:drop, routes");
+                std::process::exit(1);
+            }
+        };
+        if let Err(e) = result {
+            eprintln!("nails aborted!\n{}: {e}", e.class_name());
+            std::process::exit(1);
+        }
+    }
+
+    fn serve(self, root: PathBuf, env: String, bind: &str, port: &str) {
+        let secret = secret_key_base(&root, &env);
+        let state = Arc::new(AppState { name: self.name.clone(), root, env: env.clone(), routes: self.routes, secret });
+        let addr: SocketAddr = format!("{bind}:{port}").parse().expect("valid bind address");
+
+        println!("=> Booting Nails");
+        println!("=> Nails {} application starting in {env} http://{addr}", crate::VERSION);
+        println!("=> Run `nails server --help` for more startup options");
+
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+        runtime.block_on(async move {
+            let app = axum::Router::new().fallback(handle).with_state(state);
+            let listener = match tokio::net::TcpListener::bind(addr).await {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("Address already in use or unavailable - bind(2) for \"{addr}\": {e}");
+                    std::process::exit(1);
+                }
+            };
+            println!("* Listening on http://{addr}");
+            println!("Use Ctrl-C to stop");
+            let shutdown = async {
+                let _ = tokio::signal::ctrl_c().await;
+                println!("\n- Gracefully stopping, waiting for requests to finish\n- Goodbye!");
+            };
+            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown).await.expect("server");
+        });
+    }
+}
+
+fn flag(args: &[String], names: &[&str]) -> Option<String> {
+    args.iter().position(|a| names.contains(&a.as_str())).and_then(|i| args.get(i + 1).cloned())
+}
+
+fn step_arg(args: &[String]) -> usize {
+    args.iter()
+        .find_map(|a| a.strip_prefix("STEP="))
+        .map(str::to_string)
+        .or_else(|| std::env::var("STEP").ok())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1)
+}
+
+/// `SECRET_KEY_BASE`, or `tmp/local_secret.txt` in development, like Rails.
+fn secret_key_base(root: &Path, env: &str) -> Vec<u8> {
+    if let Ok(s) = std::env::var("SECRET_KEY_BASE") {
+        return s.into_bytes();
+    }
+    if env == "production" {
+        eprintln!("Missing `SECRET_KEY_BASE` for 'production' environment");
+        std::process::exit(1);
+    }
+    let path = root.join("tmp/local_secret.txt");
+    if let Ok(s) = std::fs::read_to_string(&path) {
+        return s.trim().as_bytes().to_vec();
+    }
+    use rand::RngCore;
+    let mut bytes = [0u8; 64];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let _ = std::fs::create_dir_all(root.join("tmp"));
+    let _ = std::fs::write(&path, &hex);
+    hex.into_bytes()
+}
+
+async fn handle(State(app): State<Arc<AppState>>, ConnectInfo(addr): ConnectInfo<SocketAddr>, req: axum::extract::Request) -> axum::response::Response {
+    let (parts, body) = req.into_parts();
+    let path = parts.uri.path().to_string();
+
+    if (parts.method == "GET" || parts.method == "HEAD")
+        && let Some(resp) = serve_static(&app.root, &path).await
+    {
+        return resp;
+    }
+
+    let body = axum::body::to_bytes(body, 16 * 1024 * 1024).await.unwrap_or_default();
+    let request = Request {
+        method: parts.method.to_string(),
+        path,
+        query_string: parts.uri.query().unwrap_or("").to_string(),
+        headers: parts.headers.iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect(),
+        remote_ip: addr.ip().to_string(),
+    };
+
+    let response = tokio::task::spawn_blocking(move || dispatch(app, request, body.to_vec())).await.unwrap_or_else(|e| {
+        crate::log(format!("Worker panicked: {e}"));
+        Response::html(500, "<h1>500 Internal Server Error</h1>")
+    });
+
+    let mut builder = axum::response::Response::builder().status(response.status);
+    for (k, v) in &response.headers {
+        builder = builder.header(k, v);
+    }
+    builder.body(axum::body::Body::from(response.body)).unwrap()
+}
+
+async fn serve_static(root: &Path, path: &str) -> Option<axum::response::Response> {
+    if path.contains("..") {
+        return None;
+    }
+    let mut file = root.join("public").join(path.trim_start_matches('/'));
+    if file.is_dir() {
+        file = file.join("index.html");
+    }
+    let bytes = tokio::fs::read(&file).await.ok()?;
+    let mime = match file.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "json" => "application/json",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "webp" => "image/webp",
+        "txt" => "text/plain",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
+    };
+    Some(axum::response::Response::builder().header("content-type", mime).body(axum::body::Body::from(bytes)).unwrap())
+}
+
+/// The full request lifecycle, run on a blocking worker thread.
+fn dispatch(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
+    let started = Instant::now();
+    crate::log(format!(
+        "\nStarted {} \"{}{}\" for {} at {}",
+        request.method,
+        request.path,
+        if request.query_string.is_empty() { String::new() } else { format!("?{}", request.query_string) },
+        request.remote_ip,
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S %z")
+    ));
+
+    let mut params = Params::new();
+    params.parse_urlencoded(request.query_string.as_bytes());
+    let is_form = request.header("content-type").is_some_and(|ct| ct.starts_with("application/x-www-form-urlencoded"));
+    if is_form {
+        params.parse_urlencoded(&body);
+    }
+
+    // Rails' Rack::MethodOverride: <input name="_method" value="patch">
+    let mut verb = request.method.clone();
+    if verb == "POST"
+        && let Some(m) = params.get("_method")
+    {
+        verb = m.to_uppercase();
+    }
+
+    let Some((route, path_params)) = app.routes.recognize(&verb, &request.path) else {
+        let resp = if request.path == "/" && !app.routes.all().iter().any(|r| r.pattern == "/") {
+            Response::html(200, welcome_page())
+        } else {
+            crate::log(format!("\nActionController::RoutingError (No route matches [{verb}] \"{}\"):", request.path));
+            routing_error(&app, &verb, &request.path)
+        };
+        crate::log(format!("Completed {} {} in {}ms", resp.status, status_text(resp.status), started.elapsed().as_millis()));
+        return resp;
+    };
+    for (k, v) in path_params {
+        params.insert(k, v);
+    }
+
+    let mut session = Session::load(request.header("cookie"), &app.session_key(), &app.secret);
+    let flash_now: BTreeMap<String, String> = session.remove("_flash").and_then(|f| serde_json::from_str(&f).ok()).unwrap_or_default();
+
+    let accepts = if request.header("accept").is_some_and(|a| a.contains("turbo-stream")) { "TURBO_STREAM" } else { "HTML" };
+    crate::log(format!("Processing by {}#{} as {accepts}", route.controller_class, route.action));
+    if params.iter().any(|(k, _)| k != "authenticity_token" && k != "_method") {
+        crate::log(format!("  Parameters: {}", params.inspect()));
+    }
+
+    let mut ctx = Ctx {
+        request,
+        params,
+        session,
+        flash_now,
+        flash_next: BTreeMap::new(),
+        controller_name: route.controller.clone(),
+        controller_class: route.controller_class.clone(),
+        action_name: route.action.clone(),
+        app: app.clone(),
+        log_lines: vec![],
+    };
+
+    // protect_from_forgery with: :exception
+    let result = if !ctx.request.is_get() && !ctx.session.verify_csrf(ctx.params.get("authenticity_token").or(ctx.request.header("x-csrf-token"))) {
+        Err(Error::InvalidAuthenticityToken)
+    } else {
+        (route.handler)(&mut ctx)
+    };
+
+    for line in std::mem::take(&mut ctx.log_lines) {
+        crate::log(line);
+    }
+
+    let mut response = match result {
+        Ok(r) => r,
+        Err(e) => {
+            crate::log(format!("\n{} ({e}):", e.class_name()));
+            error_response(&app, &ctx, &e)
+        }
+    };
+
+    if !ctx.flash_next.is_empty() {
+        let json = serde_json::to_string(&ctx.flash_next).unwrap_or_default();
+        ctx.session.insert("_flash", json);
+    }
+    if ctx.session.changed() {
+        response.headers.push(("set-cookie".into(), ctx.session.to_cookie(&app.session_key(), &app.secret)));
+    }
+
+    crate::log(format!("Completed {} {} in {}ms", response.status, status_text(response.status), started.elapsed().as_millis()));
+    response
+}
+
+pub fn status_text(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        422 => "Unprocessable Content",
+        500 => "Internal Server Error",
+        _ => "",
+    }
+}
+
+const PAGE_STYLE: &str = "body{font-family:system-ui,sans-serif;margin:0;color:#333}header{background:#c52f24;color:#fff;padding:1.2rem 2rem}h1{margin:0;font-size:1.6rem}main{padding:1rem 2rem}pre{background:#f4f4f4;padding:1rem;overflow:auto;white-space:pre-wrap}table{border-collapse:collapse}td,th{padding:.3rem .8rem;text-align:left;border-bottom:1px solid #eee;font-family:monospace}";
+
+/// The development exception page, or `public/<status>.html` in production.
+fn error_response(app: &AppState, ctx: &Ctx, e: &Error) -> Response {
+    let status = e.status();
+    if app.env != "development" {
+        let page = std::fs::read_to_string(app.root.join(format!("public/{status}.html"))).unwrap_or_else(|_| format!("<h1>{status} {}</h1>", status_text(status)));
+        return Response::html(status, page);
+    }
+    let html = format!(
+        "<!DOCTYPE html><html><head><title>Action Controller: Exception caught</title><style>{PAGE_STYLE}</style></head><body><header><h1>{} in {}#{}</h1></header><main><pre>{}</pre><h2>Request</h2><p><b>Parameters:</b></p><pre>{}</pre></main></body></html>",
+        e.class_name(),
+        ctx.controller_class,
+        ctx.action_name,
+        h(&e.to_string()),
+        h(&ctx.params.inspect()),
+    );
+    Response::html(status, html)
+}
+
+fn routing_error(app: &AppState, verb: &str, path: &str) -> Response {
+    if app.env != "development" {
+        let page = std::fs::read_to_string(app.root.join("public/404.html")).unwrap_or_else(|_| "<h1>404 Not Found</h1>".into());
+        return Response::html(404, page);
+    }
+    let rows: String = app
+        .routes
+        .all()
+        .iter()
+        .map(|r| format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}#{}</td></tr>", r.name.clone().map(|n| format!("{n}_path")).unwrap_or_default(), r.verb, h(&r.pattern), r.controller, r.action))
+        .collect();
+    let html = format!(
+        "<!DOCTYPE html><html><head><title>Action Controller: Exception caught</title><style>{PAGE_STYLE}</style></head><body><header><h1>Routing Error</h1></header><main><p>No route matches [{verb}] \"{}\"</p><h2>Routes</h2><p>Routes match in priority from top to bottom</p><table><tr><th>Helper</th><th>HTTP Verb</th><th>Path</th><th>Controller#Action</th></tr>{rows}</table></main></body></html>",
+        h(path)
+    );
+    Response::html(404, html)
+}
+
+fn welcome_page() -> String {
+    format!(
+        "<!DOCTYPE html><html><head><title>Nails {0}</title><style>body{{margin:0;height:100vh;display:grid;place-items:center;font-family:system-ui,sans-serif;background:#f0e7e9;color:#261b23}}main{{text-align:center}}h1{{font-size:3rem;margin:.2em 0}}.logo{{font-size:5rem}}p{{color:#5a4a55}}</style></head><body><main><div class=\"logo\">🔩</div><h1>Yay! You're on Nails!</h1><p><b>Nails version:</b> {0} &nbsp; <b>Rust version:</b> {1}</p><p>Get started: <code>nails generate scaffold Post title:string body:text</code></p></main></body></html>",
+        crate::VERSION,
+        option_env!("CARGO_PKG_RUST_VERSION").filter(|s| !s.is_empty()).unwrap_or("stable")
+    )
+}
