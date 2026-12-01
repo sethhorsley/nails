@@ -1,0 +1,373 @@
+//! ActiveSupport::TestCase and ActionDispatch::IntegrationTest for Nails apps.
+//!
+//! Each test thread gets its own in-memory SQLite database with the schema
+//! and `test/fixtures/*.yml` loaded, and every test runs inside a transaction
+//! that is rolled back when it ends, so tests are isolated and run in parallel.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+use rusqlite::types::Value;
+
+use crate::app::{AppState, Application};
+use crate::controller::{Request, Response};
+use crate::error::{Error, Result};
+use crate::record::{Model, ToParam, with_connection};
+
+pub use serde_json::json;
+
+static APP: OnceLock<Arc<AppState>> = OnceLock::new();
+
+fn boot(application: fn() -> Application) -> Arc<AppState> {
+    APP.get_or_init(|| application().boot_for_test()).clone()
+}
+
+/// Rolls the database back to where it was when the test started.
+pub struct TestTransaction {
+    open: bool,
+}
+
+impl TestTransaction {
+    fn begin() -> Self {
+        with_connection(|c| Ok(c.execute_batch("SAVEPOINT nails_test")?)).expect("begin test transaction");
+        Self { open: true }
+    }
+}
+
+impl Drop for TestTransaction {
+    fn drop(&mut self) {
+        if self.open {
+            let _ = with_connection(|c| Ok(c.execute_batch("ROLLBACK TO SAVEPOINT nails_test; RELEASE SAVEPOINT nails_test")?));
+            crate::mailer::clear_deliveries();
+        }
+    }
+}
+
+/// For model tests: `let _db = setup(myapp::application);`
+pub fn setup(application: fn() -> Application) -> TestTransaction {
+    boot(application);
+    TestTransaction::begin()
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+/// Rails' fixture ids: `Zlib.crc32(label) % (2**30 - 1)`, so ids are stable
+/// and associations can refer to labels.
+pub fn fixture_id(label: &str) -> i64 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for byte in label.bytes() {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    (!crc as i64) % ((1 << 30) - 1)
+}
+
+/// `posts(:one)` is `fixture::<Post>("one")`.
+pub fn fixture<M: Model>(label: &str) -> M {
+    M::find(fixture_id(label)).unwrap_or_else(|e| panic!("fixture {}({label:?}) not found: {e}", M::TABLE))
+}
+
+fn yaml_to_value(v: &serde_yaml::Value) -> Value {
+    use serde_yaml::Value as Y;
+    match v {
+        Y::Null => Value::Null,
+        Y::Bool(b) => Value::Integer(*b as i64),
+        Y::Number(n) => n.as_i64().map(Value::Integer).unwrap_or_else(|| Value::Real(n.as_f64().unwrap_or_default())),
+        Y::String(s) => Value::Text(s.clone()),
+        other => Value::Text(serde_yaml::to_string(other).unwrap_or_default().trim().to_string()),
+    }
+}
+
+/// Inserts every `test/fixtures/<table>.yml`. Foreign keys are checked only
+/// after all tables load, since fixtures may reference each other in any order.
+pub fn load_fixtures(dir: &Path) -> Result<()> {
+    let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "yml")).collect();
+    files.sort();
+    with_connection(|c| Ok(c.execute_batch("PRAGMA foreign_keys = OFF")?))?;
+    let now = crate::record::to_value(&crate::now());
+    for file in files {
+        let table = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let source = std::fs::read_to_string(&file)?;
+        let doc: BTreeMap<String, Option<BTreeMap<String, serde_yaml::Value>>> =
+            serde_yaml::from_str(&source).map_err(|e| Error::Other(format!("{}: {e}", file.display())))?;
+        let columns: Vec<String> = with_connection(|c| {
+            let mut stmt = c.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        if columns.is_empty() {
+            return Err(Error::Other(format!("fixture {} has no table named {table}", file.display())));
+        }
+        for (label, attrs) in doc {
+            let mut row: BTreeMap<String, Value> = BTreeMap::new();
+            row.insert("id".into(), Value::Integer(fixture_id(&label)));
+            for (key, value) in attrs.unwrap_or_default() {
+                if columns.contains(&key) {
+                    row.insert(key, yaml_to_value(&value));
+                } else if columns.contains(&format!("{key}_id")) {
+                    // `post: one` refers to the posts fixture labelled one.
+                    let id = value.as_str().map(fixture_id).map(Value::Integer).unwrap_or(Value::Null);
+                    row.insert(format!("{key}_id"), id);
+                } else {
+                    return Err(Error::Other(format!("fixture {table}({label}): table has no column {key}")));
+                }
+            }
+            for stamp in ["created_at", "updated_at"] {
+                if columns.iter().any(|c| c == stamp) {
+                    row.entry(stamp.into()).or_insert_with(|| now.clone());
+                }
+            }
+            let names = row.keys().map(|k| format!("\"{k}\"")).collect::<Vec<_>>().join(", ");
+            let marks = vec!["?"; row.len()].join(", ");
+            let sql = format!("INSERT INTO \"{table}\" ({names}) VALUES ({marks})");
+            with_connection(|c| Ok(c.execute(&sql, rusqlite::params_from_iter(row.values()))?))?;
+        }
+    }
+    with_connection(|c| Ok(c.execute_batch("PRAGMA foreign_keys = ON")?))
+}
+
+// ---------------------------------------------------------------------------
+// Assertions
+// ---------------------------------------------------------------------------
+
+/// `assert_difference("Post.count", 1) { ... }`
+#[track_caller]
+pub fn assert_difference<T>(count: impl Fn() -> i64, difference: i64, block: impl FnOnce() -> T) -> T {
+    let before = count();
+    let result = block();
+    let after = count();
+    assert_eq!(after - before, difference, "expected a difference of {difference}, but it changed by {}", after - before);
+    result
+}
+
+/// `assert_no_difference("Post.count") { ... }`
+#[track_caller]
+pub fn assert_no_difference<T>(count: impl Fn() -> i64, block: impl FnOnce() -> T) -> T {
+    assert_difference(count, 0, block)
+}
+
+/// Jobs waiting in the queue right now.
+pub fn enqueued_jobs() -> i64 {
+    with_connection(|c| {
+        let exists: bool = c.query_row("SELECT COUNT(*) > 0 FROM sqlite_master WHERE name = 'nails_jobs'", [], |r| r.get(0))?;
+        if !exists {
+            return Ok(0);
+        }
+        Ok(c.query_row("SELECT COUNT(*) FROM nails_jobs WHERE finished_at IS NULL AND failed_at IS NULL", [], |r| r.get(0))?)
+    })
+    .unwrap_or(0)
+}
+
+/// `assert_enqueued_jobs 1 do ... end`
+#[track_caller]
+pub fn assert_enqueued_jobs<T>(n: i64, block: impl FnOnce() -> T) -> T {
+    assert_difference(enqueued_jobs, n, block)
+}
+
+/// `perform_enqueued_jobs`: runs every due job on this thread.
+pub fn perform_enqueued_jobs() -> usize {
+    crate::jobs::work_off().expect("perform enqueued jobs")
+}
+
+/// `ActionMailer::Base.deliveries`
+pub fn deliveries() -> Vec<crate::mailer::Message> {
+    crate::mailer::deliveries()
+}
+
+/// `assert_emails 1 do ... end`
+#[track_caller]
+pub fn assert_emails<T>(n: i64, block: impl FnOnce() -> T) -> T {
+    assert_difference(|| crate::mailer::deliveries().len() as i64, n, block)
+}
+
+/// What `assert_response` accepts: a status code or a Rails symbol name.
+pub trait StatusMatcher {
+    fn matches(&self, status: u16) -> bool;
+    fn describe(&self) -> String;
+}
+
+impl StatusMatcher for u16 {
+    fn matches(&self, status: u16) -> bool {
+        *self == status
+    }
+    fn describe(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl StatusMatcher for &str {
+    fn matches(&self, status: u16) -> bool {
+        match *self {
+            "success" => (200..300).contains(&status),
+            "redirect" => (300..400).contains(&status),
+            "missing" | "not_found" => status == 404,
+            "error" => status >= 500,
+            "created" => status == 201,
+            "no_content" => status == 204,
+            "unprocessable_entity" | "unprocessable_content" => status == 422,
+            "bad_request" => status == 400,
+            other => panic!("unknown response type :{other}"),
+        }
+    }
+    fn describe(&self) -> String {
+        format!(":{self}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Integration tests
+// ---------------------------------------------------------------------------
+
+/// `ActionDispatch::IntegrationTest`: requests go straight through the app's
+/// router and controllers (no socket), cookies persist across requests, and
+/// the database is rolled back when this value drops.
+pub struct IntegrationTest {
+    app: Arc<AppState>,
+    cookies: BTreeMap<String, String>,
+    response: Option<Response>,
+    _transaction: TestTransaction,
+}
+
+impl IntegrationTest {
+    pub fn new(application: fn() -> Application) -> Self {
+        let app = boot(application);
+        Self { app, cookies: BTreeMap::new(), response: None, _transaction: TestTransaction::begin() }
+    }
+
+    /// `posts_path` is `t.path("posts")`.
+    pub fn path(&self, name: &str) -> String {
+        self.app.routes.path(name, &[]).unwrap_or_else(|| panic!("undefined route helper `{name}_path`"))
+    }
+
+    /// `post_path(@post)` is `t.path_for("post", &post)`.
+    pub fn path_for(&self, name: &str, record: &impl ToParam) -> String {
+        self.app.routes.path(name, &[record.to_param()]).unwrap_or_else(|| panic!("undefined route helper `{name}_path`"))
+    }
+
+    fn request(&mut self, method: &str, path: &str, body: Vec<u8>, content_type: Option<&str>, accept: Option<&str>) -> &Response {
+        let (path, query) = path.split_once('?').map(|(p, q)| (p.to_string(), q.to_string())).unwrap_or((path.to_string(), String::new()));
+        let mut headers = vec![("host".to_string(), "www.example.com".to_string())];
+        if let Some(ct) = content_type {
+            headers.push(("content-type".into(), ct.into()));
+        }
+        if let Some(a) = accept {
+            headers.push(("accept".into(), a.into()));
+        }
+        if !self.cookies.is_empty() {
+            let cookie = self.cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
+            headers.push(("cookie".into(), cookie));
+        }
+        let request = Request { method: method.into(), path, query_string: query, headers, remote_ip: "127.0.0.1".into() };
+        let response = crate::app::dispatch(self.app.clone(), request, body);
+        for (k, v) in &response.headers {
+            if k == "set-cookie"
+                && let Some((name, value)) = v.split(';').next().and_then(|c| c.split_once('='))
+            {
+                self.cookies.insert(name.to_string(), value.to_string());
+            }
+        }
+        self.response.insert(response)
+    }
+
+    fn form(params: &[(&str, String)]) -> Vec<u8> {
+        let mut s = form_urlencoded::Serializer::new(String::new());
+        for (k, v) in params {
+            s.append_pair(k, v);
+        }
+        s.finish().into_bytes()
+    }
+
+    pub fn get(&mut self, path: &str) -> &Response {
+        self.request("GET", path, vec![], None, None)
+    }
+
+    /// `post posts_url, params: { post: { title: "x" } }` is
+    /// `t.post(&t.path("posts"), &[("post[title]", "x".into())])`.
+    pub fn post(&mut self, path: &str, params: &[(&str, String)]) -> &Response {
+        self.request("POST", path, Self::form(params), Some("application/x-www-form-urlencoded"), None)
+    }
+
+    pub fn patch(&mut self, path: &str, params: &[(&str, String)]) -> &Response {
+        self.request("PATCH", path, Self::form(params), Some("application/x-www-form-urlencoded"), None)
+    }
+
+    pub fn put(&mut self, path: &str, params: &[(&str, String)]) -> &Response {
+        self.request("PUT", path, Self::form(params), Some("application/x-www-form-urlencoded"), None)
+    }
+
+    pub fn delete(&mut self, path: &str) -> &Response {
+        self.request("DELETE", path, vec![], None, None)
+    }
+
+    pub fn get_json(&mut self, path: &str) -> &Response {
+        self.request("GET", path, vec![], None, Some("application/json"))
+    }
+
+    /// `post posts_url, params: {...}, as: :json`
+    pub fn post_json(&mut self, path: &str, body: serde_json::Value) -> &Response {
+        self.request("POST", path, body.to_string().into_bytes(), Some("application/json"), Some("application/json"))
+    }
+
+    pub fn patch_json(&mut self, path: &str, body: serde_json::Value) -> &Response {
+        self.request("PATCH", path, body.to_string().into_bytes(), Some("application/json"), Some("application/json"))
+    }
+
+    pub fn delete_json(&mut self, path: &str) -> &Response {
+        self.request("DELETE", path, vec![], None, Some("application/json"))
+    }
+
+    /// `response`
+    pub fn response(&self) -> &Response {
+        self.response.as_ref().expect("no request has been made yet")
+    }
+
+    /// `response.body`
+    pub fn body(&self) -> String {
+        String::from_utf8_lossy(&self.response().body).into_owned()
+    }
+
+    /// `response.parsed_body` for JSON responses.
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.response().body).unwrap_or_else(|e| panic!("response is not JSON ({e}): {}", self.body()))
+    }
+
+    /// `assert_response :success` is `t.assert_response("success")`; codes work too.
+    #[track_caller]
+    pub fn assert_response(&self, expected: impl StatusMatcher) {
+        let status = self.response().status;
+        assert!(expected.matches(status), "Expected response to be a <{}>, but was a <{status}>\n{}", expected.describe(), self.excerpt());
+    }
+
+    /// `assert_redirected_to post_url(@post)`
+    #[track_caller]
+    pub fn assert_redirected_to(&self, path: &str) {
+        let location = self.response().headers.iter().find(|(k, _)| k == "location").map(|(_, v)| v.as_str()).unwrap_or("");
+        let location = location.strip_prefix("http://www.example.com").unwrap_or(location);
+        assert!((300..400).contains(&self.response().status), "Expected response to be a redirect, but was a <{}>\n{}", self.response().status, self.excerpt());
+        assert_eq!(location, path, "Expected redirect to <{path}>, but was <{location}>");
+    }
+
+    /// Asserts the body contains `text` (a lightweight `assert_select`).
+    #[track_caller]
+    pub fn assert_body_includes(&self, text: &str) {
+        assert!(self.body().contains(text), "Expected response body to include {text:?}\n{}", self.excerpt());
+    }
+
+    /// `follow_redirect!`
+    pub fn follow_redirect(&mut self) -> &Response {
+        let location = self.response().headers.iter().find(|(k, _)| k == "location").map(|(_, v)| v.clone()).expect("not a redirect");
+        let path = location.strip_prefix("http://www.example.com").unwrap_or(&location).to_string();
+        self.get(&path)
+    }
+
+    fn excerpt(&self) -> String {
+        let body = self.body();
+        let short: String = body.chars().take(600).collect();
+        if short.len() < body.len() { format!("{short}...") } else { short }
+    }
+}

@@ -32,7 +32,7 @@ thread_local! {
 /// `ActiveRecord::Base.establish_connection`. Called once at boot.
 pub fn establish_connection(path: impl AsRef<Path>) {
     let path = path.as_ref().to_path_buf();
-    if let Some(dir) = path.parent() {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         let _ = std::fs::create_dir_all(dir);
     }
     let _ = DATABASE.set(path);
@@ -45,19 +45,40 @@ pub fn database_path() -> Option<&'static Path> {
 /// Runs `f` with this thread's connection, opening it on first use. Each
 /// worker thread keeps its own SQLite connection, so there is no pool to manage.
 pub fn with_connection<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    let conn = CONNECTION.with(|cell| -> Result<Rc<Connection>> {
+    let (conn, fresh) = CONNECTION.with(|cell| -> Result<(Rc<Connection>, bool)> {
         let mut slot = cell.borrow_mut();
         if let Some(conn) = slot.as_ref() {
-            return Ok(conn.clone());
+            return Ok((conn.clone(), false));
         }
         let path = DATABASE.get().ok_or_else(|| Error::Other("No database connection established".into()))?;
-        let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+        let conn = if path.as_os_str() == ":memory:" {
+            let conn = Connection::open_in_memory()?;
+            conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+            conn
+        } else {
+            let conn = Connection::open(path)?;
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+            conn
+        };
         let conn = Rc::new(conn);
         *slot = Some(conn.clone());
-        Ok(conn)
+        Ok((conn, true))
     })?;
+    // Runs after the slot is filled, so the hook can query through this connection.
+    if fresh && let Some(hook) = ON_CONNECT.get() {
+        hook()?;
+    }
     f(&conn)
+}
+
+type OnConnect = Box<dyn Fn() -> Result<()> + Send + Sync>;
+static ON_CONNECT: OnceLock<OnConnect> = OnceLock::new();
+
+/// Runs once for every new connection, before its first query. The test
+/// suite uses it to load the schema and fixtures into each thread's
+/// in-memory database.
+pub fn on_connect(hook: impl Fn() -> Result<()> + Send + Sync + 'static) {
+    let _ = ON_CONNECT.set(Box::new(hook));
 }
 
 thread_local! {

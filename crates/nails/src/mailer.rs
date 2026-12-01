@@ -8,7 +8,6 @@
 //!
 //! Override with `NAILS_MAIL_DELIVERY=file|test|smtp`.
 
-use std::sync::Mutex;
 use std::time::Instant;
 
 use lettre::message::{MultiPart, header::ContentType};
@@ -142,20 +141,26 @@ impl Mail {
     }
 }
 
-static DELIVERIES: Mutex<Vec<Message>> = Mutex::new(Vec::new());
+thread_local! {
+    // Per thread, so parallel tests each see only their own mail.
+    static DELIVERIES: std::cell::RefCell<Vec<Message>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// `ActionMailer::Base.deliveries` in the test environment.
 pub fn deliveries() -> Vec<Message> {
-    DELIVERIES.lock().unwrap().clone()
+    DELIVERIES.with(|d| d.borrow().clone())
 }
 
 pub fn clear_deliveries() {
-    DELIVERIES.lock().unwrap().clear();
+    DELIVERIES.with(|d| d.borrow_mut().clear());
 }
 
 fn delivery_method() -> String {
     if let Ok(m) = std::env::var("NAILS_MAIL_DELIVERY") {
         return m;
+    }
+    if crate::app::current().is_some_and(|a| a.env == "test") {
+        return "test".into();
     }
     match std::env::var("NAILS_ENV").as_deref() {
         Ok("test") => "test".into(),
@@ -168,7 +173,7 @@ impl Message {
     pub fn deliver(&self) -> Result<()> {
         let started = Instant::now();
         match delivery_method().as_str() {
-            "test" => DELIVERIES.lock().unwrap().push(self.clone()),
+            "test" => DELIVERIES.with(|d| d.borrow_mut().push(self.clone())),
             "smtp" => {
                 use lettre::Transport;
                 let url = std::env::var("SMTP_URL").map_err(|_| Error::Other("SMTP_URL is not set".into()))?;

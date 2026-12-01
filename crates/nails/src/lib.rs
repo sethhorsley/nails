@@ -19,6 +19,7 @@ pub mod params;
 pub mod record;
 pub mod routing;
 pub mod session;
+pub mod testing;
 pub mod view;
 
 pub use app::Application;
@@ -46,11 +47,30 @@ pub fn now() -> DateTime {
     now.duration_trunc(TimeDelta::microseconds(1)).unwrap_or(now)
 }
 
-/// Writes one line to the development log (stdout).
+static LOG_FILE: std::sync::OnceLock<std::sync::Mutex<std::fs::File>> = std::sync::OnceLock::new();
+
+/// Sends the log to a file instead of stdout, like `log/test.log`.
+pub fn log_to_file(path: impl AsRef<std::path::Path>) {
+    let path = path.as_ref();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = LOG_FILE.set(std::sync::Mutex::new(file));
+    }
+}
+
+/// Writes one line to the log: stdout, or the file set by [`log_to_file`].
 pub fn log(line: impl AsRef<str>) {
     use std::io::Write;
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{}", line.as_ref());
+    match LOG_FILE.get() {
+        Some(file) => {
+            let _ = writeln!(file.lock().unwrap(), "{}", line.as_ref());
+        }
+        None => {
+            let _ = writeln!(std::io::stdout().lock(), "{}", line.as_ref());
+        }
+    }
 }
 
 /// `Rails::HealthController#show`, mounted at `/up` by the app template.

@@ -11,6 +11,11 @@ edition = "2024"
 nails = { path = "__NAILS_PATH__" }
 serde = { version = "1", features = ["derive"] }
 
+# `nails test` runs the suite in test/, like Rails' test directory.
+[[test]]
+name = "test"
+path = "test/main.rs"
+
 # Keeps this app out of any enclosing Cargo workspace.
 [workspace]
 "##;
@@ -36,24 +41,60 @@ A [Nails](https://github.com/) __VERSION__ application.
 
     pub const MAIN_RS: &str = r##"// This is `bin/rails`: `nails server`, `nails db:migrate` etc. run this binary.
 
-#[path = "../app/mod.rs"]
-mod app;
-#[path = "../config/routes.rs"]
-mod routes;
-#[path = "../db/migrate/mod.rs"]
-mod migrate;
-#[path = "../db/seeds.rs"]
-mod seeds;
-
 fn main() {
+    __APP__::application().run();
+}
+"##;
+
+    pub const LIB_RS: &str = r##"// This is config/application.rb: the app's code, compiled as a library so the
+// binary and the test suite share it.
+
+#[path = "../app/mod.rs"]
+pub mod app;
+#[path = "../config/routes.rs"]
+pub mod routes;
+#[path = "../db/migrate/mod.rs"]
+pub mod migrate;
+#[path = "../db/seeds.rs"]
+pub mod seeds;
+
+pub fn application() -> nails::Application {
     nails::Application::new("__APP__")
         .routes(routes::draw)
         .jobs(app::jobs::register)
         .migrations(migrate::all())
         .seeds(seeds::run)
-        .run();
 }
 "##;
+
+    pub const TEST_MAIN: &str = r##"// The test suite, run with `nails test`. Every file under test/ is a module.
+mod controllers;
+mod models;
+mod test_helper;
+"##;
+
+    pub const TEST_HELPER: &str = r##"// Shared setup for every test, like test/test_helper.rb.
+#![allow(dead_code, unused_imports)]
+
+pub use __APP__::app::models::*;
+pub use nails::prelude::*;
+pub use nails::testing::*;
+
+/// An integration session (`ActionDispatch::IntegrationTest`). Its database
+/// changes roll back when it drops.
+pub fn app() -> IntegrationTest {
+    IntegrationTest::new(__APP__::application)
+}
+
+/// For model tests (`ActiveSupport::TestCase`): `let _db = setup();`
+pub fn setup() -> TestTransaction {
+    nails::testing::setup(__APP__::application)
+}
+"##;
+
+    pub const TEST_MODELS_MOD: &str = "// Model tests are added here by `nails generate`.\n";
+
+    pub const TEST_CONTROLLERS_MOD: &str = "// Controller tests are added here by `nails generate`.\n";
 
     pub const APP_MOD: &str = "pub mod controllers;\npub mod jobs;\npub mod mailers;\npub mod models;\n";
 
@@ -498,6 +539,130 @@ pub struct __CLASS__Mailer;
 
 impl __CLASS__Mailer {
 __ACTIONS__}
+"##;
+
+    pub const FIXTURE: &str = r##"# Read about fixtures at https://api.rubyonrails.org/classes/ActiveRecord/FixtureSet.html
+# Load one in a test with `fixture::<__CLASS__>("one")`.
+
+one:
+__FIELDS__
+two:
+__FIELDS__"##;
+
+    pub const MODEL_TEST: &str = r##"#[allow(unused_imports)]
+use crate::test_helper::*;
+
+// #[test]
+// fn the_truth() {
+//     let _db = setup();
+//     assert!(true);
+// }
+"##;
+
+    pub const CONTROLLER_TEST: &str = r##"use crate::test_helper::*;
+
+fn setup() -> (IntegrationTest, __CLASS__) {
+    (app(), fixture::<__CLASS__>("one"))
+}
+
+#[test]
+fn should_get_index() {
+    let (mut t, _) = setup();
+    t.get(&t.path("__PLURAL__"));
+    t.assert_response("success");
+}
+
+#[test]
+fn should_get_new() {
+    let (mut t, _) = setup();
+    t.get(&t.path("new___SINGULAR__"));
+    t.assert_response("success");
+}
+
+#[test]
+fn should_create___SINGULAR__() {
+    let (mut t, __SINGULAR__) = setup();
+    assert_difference(|| __CLASS__::count().unwrap(), 1, || {
+        t.post(&t.path("__PLURAL__"), &[__PARAMS__]);
+    });
+    t.assert_redirected_to(&t.path_for("__SINGULAR__", &__CLASS__::last().unwrap().unwrap()));
+}
+
+#[test]
+fn should_show___SINGULAR__() {
+    let (mut t, __SINGULAR__) = setup();
+    t.get(&t.path_for("__SINGULAR__", &__SINGULAR__));
+    t.assert_response("success");
+}
+
+#[test]
+fn should_get_edit() {
+    let (mut t, __SINGULAR__) = setup();
+    t.get(&t.path_for("edit___SINGULAR__", &__SINGULAR__));
+    t.assert_response("success");
+}
+
+#[test]
+fn should_update___SINGULAR__() {
+    let (mut t, __SINGULAR__) = setup();
+    t.patch(&t.path_for("__SINGULAR__", &__SINGULAR__), &[__PARAMS__]);
+    t.assert_redirected_to(&t.path_for("__SINGULAR__", &__SINGULAR__));
+}
+
+#[test]
+fn should_destroy___SINGULAR__() {
+    let (mut t, __SINGULAR__) = setup();
+    assert_difference(|| __CLASS__::count().unwrap(), -1, || {
+        t.delete(&t.path_for("__SINGULAR__", &__SINGULAR__));
+    });
+    t.assert_redirected_to(&t.path("__PLURAL__"));
+}
+"##;
+
+    pub const API_CONTROLLER_TEST: &str = r##"use crate::test_helper::*;
+
+fn setup() -> (IntegrationTest, __CLASS__) {
+    (app(), fixture::<__CLASS__>("one"))
+}
+
+#[test]
+fn should_get_index() {
+    let (mut t, _) = setup();
+    t.get_json(&t.path("__PLURAL__"));
+    t.assert_response("success");
+}
+
+#[test]
+fn should_create___SINGULAR__() {
+    let (mut t, __SINGULAR__) = setup();
+    assert_difference(|| __CLASS__::count().unwrap(), 1, || {
+        t.post_json(&t.path("__PLURAL__"), json!({ "__SINGULAR__": { __JSON__ } }));
+    });
+    t.assert_response("created");
+}
+
+#[test]
+fn should_show___SINGULAR__() {
+    let (mut t, __SINGULAR__) = setup();
+    t.get_json(&t.path_for("__SINGULAR__", &__SINGULAR__));
+    t.assert_response("success");
+}
+
+#[test]
+fn should_update___SINGULAR__() {
+    let (mut t, __SINGULAR__) = setup();
+    t.patch_json(&t.path_for("__SINGULAR__", &__SINGULAR__), json!({ "__SINGULAR__": { __JSON__ } }));
+    t.assert_response("success");
+}
+
+#[test]
+fn should_destroy___SINGULAR__() {
+    let (mut t, __SINGULAR__) = setup();
+    assert_difference(|| __CLASS__::count().unwrap(), -1, || {
+        t.delete_json(&t.path_for("__SINGULAR__", &__SINGULAR__));
+    });
+    t.assert_response("no_content");
+}
 "##;
 
     pub const PLAIN_CONTROLLER: &str = r##"use nails::prelude::*;

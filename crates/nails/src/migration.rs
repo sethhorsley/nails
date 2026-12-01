@@ -274,7 +274,7 @@ pub fn applied_versions() -> Result<Vec<String>> {
 
 fn banner(text: String) {
     let pad = 79usize.saturating_sub(text.len() + 1);
-    println!("{text} {}", "=".repeat(pad));
+    crate::log(format!("{text} {}", "=".repeat(pad)));
 }
 
 fn run(migration: &Migration, direction_up: bool) -> Result<()> {
@@ -295,12 +295,12 @@ fn run(migration: &Migration, direction_up: bool) -> Result<()> {
     let started = Instant::now();
     crate::record::transaction(|| {
         for op in &ops {
-            println!("-- {}", op.describe());
+            crate::log(format!("-- {}", op.describe()));
             let t = Instant::now();
             for sql in op.up_sql() {
                 with_connection(|c| Ok(c.execute_batch(&sql)?))?;
             }
-            println!("   -> {:.4}s", t.elapsed().as_secs_f64());
+            crate::log(format!("   -> {:.4}s", t.elapsed().as_secs_f64()));
         }
         with_connection(|c| {
             if direction_up {
@@ -312,7 +312,7 @@ fn run(migration: &Migration, direction_up: bool) -> Result<()> {
         })
     })?;
     banner(format!("== {} {}: {} ({:.4}s)", migration.version, migration.name, label.1, started.elapsed().as_secs_f64()));
-    println!();
+    crate::log("");
     Ok(())
 }
 

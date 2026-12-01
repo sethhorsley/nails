@@ -40,6 +40,11 @@ controller and model code, no `.await`.
 | Solid Queue / `bin/jobs`               | `nails_jobs` SQLite table / `nails jobs` (in-server in development) |
 | `UserMailer.with(user:).welcome.deliver_later` | `UserMailer::welcome(&user).deliver_later()?` |
 | letter_opener / `ActionMailer::Base.deliveries` | `/nails/mails` in development / `nails::mailer::deliveries()` in test |
+| `bin/rails test`                       | `nails test` (each test: own in-memory DB, rolled back) |
+| `test/fixtures/posts.yml`, `posts(:one)` | same YAML, `fixture::<Post>("one")` (same ids as Rails) |
+| `get posts_url; assert_response :success` | `t.get(&t.path("posts")); t.assert_response("success")` |
+| `assert_difference("Post.count") { }`  | `assert_difference(\|\| Post::count().unwrap(), 1, \|\| { ... })` |
+| `assert_enqueued_jobs`, `assert_emails` | same names, plus `perform_enqueued_jobs()`        |
 | `app/views/posts/index.html.erb`       | `app/views/posts/index.html.jinja`                 |
 | `<%= yield %>` / `content_for :title`  | `{{ yield }}` / `{{ content_for("title", "...") }}` |
 | `link_to`, `button_to`, `form_with`    | same names, Jinja call syntax                      |
@@ -55,4 +60,4 @@ controller and model code, no `.await`.
 
 `has_one`, `has_many :through`, eager loading (`includes`), Action Cable,
 Active Storage, encrypted credentials, the console, code reloading, Postgres/MySQL,
-system tests, and Kamal deploys. Session cookies are signed, not encrypted.
+system tests (browser), `assert_select`, and Kamal deploys. Session cookies are signed, not encrypted.

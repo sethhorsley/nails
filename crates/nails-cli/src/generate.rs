@@ -118,6 +118,31 @@ impl Field {
         }
     }
 
+    /// A sample value for `test/fixtures/*.yml`, like Rails' MyString.
+    fn fixture_line(&self) -> String {
+        let value = match self.kind.as_str() {
+            "references" | "belongs_to" => "one".to_string(),
+            "text" => "MyText".into(),
+            "integer" => "1".into(),
+            "float" | "decimal" => "9.99".into(),
+            "boolean" => "false".into(),
+            "date" => chrono::Utc::now().format("%Y-%m-%d").to_string(),
+            "datetime" | "timestamp" => chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            _ => "MyString".into(),
+        };
+        format!("  {}: {value}\n", self.name)
+    }
+
+    /// The field as a form param value in generated controller tests.
+    fn test_param(&self, record: &str) -> String {
+        let field = format!("{record}.{}", self.column());
+        match self.rust_type() {
+            "String" => format!("{field}.clone()"),
+            t if t.starts_with("Option") => format!("{field}.map(|v| v.to_string()).unwrap_or_default()"),
+            _ => format!("{field}.to_string()"),
+        }
+    }
+
     fn form_helper(&self) -> &'static str {
         match self.kind.as_str() {
             "text" => "text_area",
@@ -183,9 +208,68 @@ fn add_route(root: &Path, line: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// API apps (`nails new --api`) call `.api_only()` in src/main.rs.
+/// The file holding the `nails::Application` builder chain.
+fn application_file(root: &Path) -> std::path::PathBuf {
+    let lib = root.join("src/lib.rs");
+    if lib.exists() { lib } else { root.join("src/main.rs") }
+}
+
+/// API apps (`nails new --api`) call `.api_only()` on the application.
 fn is_api(root: &Path) -> bool {
-    std::fs::read_to_string(root.join("src/main.rs")).is_ok_and(|m| m.contains(".api_only()"))
+    std::fs::read_to_string(application_file(root)).is_ok_and(|m| m.contains(".api_only()"))
+}
+
+fn package_name(root: &Path) -> Result<String, String> {
+    let cargo = std::fs::read_to_string(root.join("Cargo.toml")).map_err(|e| e.to_string())?;
+    cargo
+        .lines()
+        .find_map(|l| l.strip_prefix("name = ").map(|v| v.trim_matches('"').replace('-', "_")))
+        .ok_or_else(|| "Cargo.toml has no package name".into())
+}
+
+/// Makes sure the app has a test suite. Apps from before Nails had tests keep
+/// everything in src/main.rs; split that into src/lib.rs so tests can link it.
+fn ensure_test_setup(root: &Path) -> Result<(), String> {
+    let app = package_name(root)?;
+    let fill = |s: &str| s.replace("__APP__", &app);
+    if !root.join("src/lib.rs").exists() {
+        let main = std::fs::read_to_string(root.join("src/main.rs")).map_err(|e| e.to_string())?;
+        let (Some(start), Some(end)) = (main.find("nails::Application::new("), main.find(".run();")) else {
+            return Err("src/main.rs doesn't look like a generated Nails main; move the app into src/lib.rs with `pub fn application()` to add tests".into());
+        };
+        let mods: String = main
+            .lines()
+            .filter(|l| l.starts_with("#[path") || l.starts_with("mod "))
+            .map(|l| if l.starts_with("mod ") { format!("pub {l}\n") } else { format!("{l}\n") })
+            .collect();
+        let chain = main[start..end].trim_end();
+        let lib = format!("// The app's code, compiled as a library so the binary and the tests share it.\n\n{mods}\npub fn application() -> nails::Application {{\n    {chain}\n}}\n");
+        std::fs::write(root.join("src/lib.rs"), lib).map_err(|e| e.to_string())?;
+        std::fs::write(root.join("src/main.rs"), fill(crate::templates::app::MAIN_RS)).map_err(|e| e.to_string())?;
+        println!("     \x1b[1;33mconvert\x1b[0m  src/main.rs -> src/lib.rs + src/main.rs");
+    }
+    let cargo_path = root.join("Cargo.toml");
+    let cargo = std::fs::read_to_string(&cargo_path).map_err(|e| e.to_string())?;
+    if !cargo.contains("[[test]]") {
+        let block = "# `nails test` runs the suite in test/, like Rails' test directory.\n[[test]]\nname = \"test\"\npath = \"test/main.rs\"\n\n";
+        let updated = match cargo.find("# Keeps this app out") {
+            Some(i) => format!("{}{block}{}", &cargo[..i], &cargo[i..]),
+            None => format!("{cargo}\n{block}"),
+        };
+        std::fs::write(&cargo_path, updated).map_err(|e| e.to_string())?;
+    }
+    use crate::templates::app as a;
+    for (rel, contents) in [
+        ("test/main.rs", a::TEST_MAIN),
+        ("test/test_helper.rs", a::TEST_HELPER),
+        ("test/models/mod.rs", a::TEST_MODELS_MOD),
+        ("test/controllers/mod.rs", a::TEST_CONTROLLERS_MOD),
+    ] {
+        if !root.join(rel).exists() {
+            create_file(root, rel, &fill(contents))?;
+        }
+    }
+    Ok(())
 }
 
 fn model(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
@@ -198,6 +282,14 @@ fn model(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
     }
     body.push_str("        t.timestamps();\n    });\n");
     write_migration(root, &format!("create_{}", n.plural), &body)?;
+
+    ensure_test_setup(root)?;
+    println!("      \x1b[1;32minvoke\x1b[0m  test_unit");
+    create_file(root, &format!("test/models/{}_test.rs", n.singular), t::MODEL_TEST)?;
+    append_line(root, "test/models/mod.rs", &format!("mod {}_test;", n.singular))?;
+    let fixture_fields: String = fields.iter().map(Field::fixture_line).collect();
+    let fixture_fields = if fixture_fields.is_empty() { "  # column: value\n".to_string() } else { fixture_fields };
+    create_file(root, &format!("test/fixtures/{}.yml", n.plural), &format!("{}\n", n.fill(t::FIXTURE).replace("__FIELDS__", &fixture_fields).trim_end()))?;
 
     let struct_fields: String = fields
         .iter()
@@ -217,7 +309,12 @@ fn scaffold(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
     model(root, name, args)?;
 
     println!("      \x1b[1;32minvoke\x1b[0m  resource_route");
-    add_route(root, &format!("    r.resources::<{}Controller>({:?});", n.plural_class, n.plural))?;
+    if is_api(root) {
+        // API apps have no new/edit forms, like `resources` under config.api_only.
+        add_route(root, &format!("    r.resources_only::<{}Controller>({:?}, &[\"index\", \"show\", \"create\", \"update\", \"destroy\"]);", n.plural_class, n.plural))?;
+    } else {
+        add_route(root, &format!("    r.resources::<{}Controller>({:?});", n.plural_class, n.plural))?;
+    }
 
     println!("      \x1b[1;32minvoke\x1b[0m  scaffold_controller");
     let api = is_api(root);
@@ -227,6 +324,12 @@ fn scaffold(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
     create_file(root, &format!("app/controllers/{controller_file}.rs"), &n.fill(template).replace("__PERMIT__", &permit))?;
     append_line(root, "app/controllers/mod.rs", &format!("pub mod {controller_file};"))?;
     append_line(root, "app/controllers/mod.rs", &format!("pub use {controller_file}::{}Controller;", n.plural_class))?;
+
+    let params = fields.iter().map(|f| format!("(\"{}[{}]\", {})", n.singular, f.column(), f.test_param(&n.singular))).collect::<Vec<_>>().join(", ");
+    let json = fields.iter().map(|f| format!("\"{}\": {}.{}", f.column(), n.singular, f.column())).collect::<Vec<_>>().join(", ");
+    let test = if api { t::API_CONTROLLER_TEST } else { t::CONTROLLER_TEST };
+    create_file(root, &format!("test/controllers/{controller_file}_test.rs"), &n.fill(test).replace("__PARAMS__", &params).replace("__JSON__", &json))?;
+    append_line(root, "test/controllers/mod.rs", &format!("mod {controller_file}_test;"))?;
 
     if api {
         return Ok(());
@@ -317,8 +420,8 @@ fn job(root: &Path, name: &str) -> Result<(), String> {
     let file = format!("{base}_job");
     ensure_app_module(root, "jobs", crate::templates::app::JOBS_MOD)?;
 
-    // Wire the registry into main.rs and serde into Cargo.toml if missing.
-    let main_path = root.join("src/main.rs");
+    // Wire the registry into the application and serde into Cargo.toml if missing.
+    let main_path = application_file(root);
     let main = std::fs::read_to_string(&main_path).map_err(|e| e.to_string())?;
     if !main.contains(".jobs(") {
         let updated = main.replacen(".routes(routes::draw)", ".routes(routes::draw)\n        .jobs(app::jobs::register)", 1);

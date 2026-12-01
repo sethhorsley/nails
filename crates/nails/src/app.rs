@@ -87,6 +87,37 @@ impl Application {
         self
     }
 
+    /// Boots the app for the test suite: an in-memory database per thread
+    /// (schema + fixtures loaded on connect), logging to `log/test.log`.
+    pub(crate) fn boot_for_test(self) -> Arc<AppState> {
+        let root = std::env::current_dir().expect("current directory");
+        crate::log_to_file(root.join("log/test.log"));
+        crate::record::establish_connection(":memory:");
+        let migrations = self.migrations.clone();
+        let fixtures = root.join("test/fixtures");
+        crate::record::on_connect(move || {
+            migration::migrate(&migrations)?;
+            crate::jobs::ensure_table()?;
+            crate::testing::load_fixtures(&fixtures)
+        });
+        let mut jobs = Jobs::default();
+        if let Some(register) = self.jobs {
+            register(&mut jobs);
+        }
+        crate::jobs::install(jobs);
+        let state = Arc::new(AppState {
+            name: self.name.clone(),
+            secret: b"test-secret".to_vec(),
+            root,
+            env: "test".into(),
+            routes: self.routes,
+            api_only: self.api_only,
+            default_host: "www.example.com".into(),
+        });
+        let _ = CURRENT.set(state.clone());
+        CURRENT.get().cloned().unwrap_or(state)
+    }
+
     /// Parses the command line, like `bin/rails`.
     pub fn run(self) {
         let args: Vec<String> = std::env::args().skip(1).collect();
@@ -294,7 +325,7 @@ async fn serve_static(root: &Path, path: &str) -> Option<axum::response::Respons
 }
 
 /// The full request lifecycle, run on a blocking worker thread.
-fn dispatch(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
+pub(crate) fn dispatch(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
     let started = Instant::now();
     crate::log(format!(
         "\nStarted {} \"{}{}\" for {} at {}",
@@ -416,7 +447,8 @@ fn dispatch(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
     };
 
     // protect_from_forgery with: :exception
-    let result = if !app.api_only && !ctx.request.is_get() && !ctx.session.verify_csrf(ctx.params.get("authenticity_token").or(ctx.request.header("x-csrf-token"))) {
+    // Like Rails, forgery protection is off in the test environment.
+    let result = if !app.api_only && app.env != "test" && !ctx.request.is_get() && !ctx.session.verify_csrf(ctx.params.get("authenticity_token").or(ctx.request.header("x-csrf-token"))) {
         Err(Error::InvalidAuthenticityToken)
     } else {
         (route.handler)(&mut ctx)

@@ -27,6 +27,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
         ("README.md", t::README),
         (".gitignore", t::GITIGNORE),
         ("src/main.rs", t::MAIN_RS),
+        ("src/lib.rs", t::LIB_RS),
+        ("test/main.rs", t::TEST_MAIN),
+        ("test/test_helper.rs", t::TEST_HELPER),
+        ("test/models/mod.rs", t::TEST_MODELS_MOD),
+        ("test/controllers/mod.rs", t::TEST_CONTROLLERS_MOD),
+        ("test/fixtures/.keep", ""),
         ("app/mod.rs", t::APP_MOD),
         ("app/controllers/mod.rs", t::CONTROLLERS_MOD),
         ("app/models/mod.rs", t::MODELS_MOD),
@@ -51,7 +57,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         if api && html_only.contains(rel) {
             continue;
         }
-        let contents = if api && *rel == "src/main.rs" { contents.replace("        .seeds(seeds::run)\n", "        .seeds(seeds::run)\n        .api_only()\n") } else { contents.to_string() };
+        let contents = if api && *rel == "src/lib.rs" { contents.replace("        .seeds(seeds::run)\n", "        .seeds(seeds::run)\n        .api_only()\n") } else { contents.to_string() };
         create_file(&root, rel, &fill(&contents))?;
     }
     for (code, message) in [

@@ -126,7 +126,11 @@ impl Jobs {
 }
 
 static REGISTRY: OnceLock<Jobs> = OnceLock::new();
-static TABLE: OnceLock<()> = OnceLock::new();
+
+thread_local! {
+    // Per connection (connections are per thread): has the table been ensured?
+    static TABLE_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Installs the job registry (plus the built-in mail delivery job). Called
 /// at boot by `Application::run`; tests call it directly.
@@ -135,8 +139,8 @@ pub fn install(mut jobs: Jobs) {
     let _ = REGISTRY.set(jobs);
 }
 
-fn ensure_table() -> Result<()> {
-    if TABLE.get().is_some() {
+pub(crate) fn ensure_table() -> Result<()> {
+    if TABLE_READY.get() {
         return Ok(());
     }
     with_connection(|c| {
@@ -158,7 +162,7 @@ fn ensure_table() -> Result<()> {
         )?;
         Ok(())
     })?;
-    let _ = TABLE.set(());
+    TABLE_READY.set(true);
     Ok(())
 }
 
