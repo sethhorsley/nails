@@ -35,6 +35,11 @@ controller and model code, no `.await`.
 | `index.json.jbuilder`                  | `index.json.jinja` (values auto JSON-encoded)      |
 | `render json: @post.errors, status: 422` | `c.render_json(422, &errors.as_json())`          |
 | `rails new --api`                      | `nails new --api` (no sessions, CSRF or views)     |
+| `CleanupJob.perform_later(post)`       | `CleanupJob { post_id }.perform_later()?`          |
+| `set(wait: 1.hour).perform_later`      | `.perform_later_in(Duration::from_secs(3600))`     |
+| Solid Queue / `bin/jobs`               | `nails_jobs` SQLite table / `nails jobs` (in-server in development) |
+| `UserMailer.with(user:).welcome.deliver_later` | `UserMailer::welcome(&user).deliver_later()?` |
+| letter_opener / `ActionMailer::Base.deliveries` | `/nails/mails` in development / `nails::mailer::deliveries()` in test |
 | `app/views/posts/index.html.erb`       | `app/views/posts/index.html.jinja`                 |
 | `<%= yield %>` / `content_for :title`  | `{{ yield }}` / `{{ content_for("title", "...") }}` |
 | `link_to`, `button_to`, `form_with`    | same names, Jinja call syntax                      |
@@ -48,6 +53,6 @@ controller and model code, no `.await`.
 
 ## Not built yet
 
-`has_one`, `has_many :through`, eager loading (`includes`), Action Mailer, Active Job / Solid Queue, Action Cable,
+`has_one`, `has_many :through`, eager loading (`includes`), Action Cable,
 Active Storage, encrypted credentials, the console, code reloading, Postgres/MySQL,
 system tests, and Kamal deploys. Session cookies are signed, not encrypted.

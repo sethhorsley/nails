@@ -14,13 +14,15 @@ const USAGE: &str = "Usage:
   nails new APP_PATH [--api]                 Create a new Nails application
 
 Inside an application:
-  nails generate GENERATOR [args] (g)        scaffold, model, controller, migration
+  nails generate GENERATOR [args] (g)        scaffold, model, controller, migration, job, mailer
   nails server [-p PORT] [-b IP]   (s)       Start the server
   nails db:migrate                           Run pending migrations
   nails db:rollback [STEP=n]                 Revert the last migration(s)
   nails db:migrate:status                    Show migration status
   nails db:seed | db:prepare | db:drop       Seed, set up, or drop the database
   nails routes                               List all routes
+  nails jobs                                 Run a background job worker
+  nails jobs:status | jobs:work_off          Show queue counts / run due jobs once
   nails test                                 Run the test suite (cargo test)
   nails version (-v)                         Show the Nails version";
 
@@ -43,8 +45,8 @@ fn main() {
             Ok(())
         }
         "test" | "t" => app_root().map(|root| cargo(&root, &["test"], &[])),
-        "server" | "s" | "routes" => app_root().map(|root| cargo(&root, &["run", "--quiet", "--"], &args)),
-        c if c.starts_with("db:") => app_root().map(|root| cargo(&root, &["run", "--quiet", "--"], &args)),
+        "server" | "s" | "routes" | "jobs" => app_root().map(|root| cargo(&root, &["run", "--quiet", "--"], &args)),
+        c if c.starts_with("db:") || c.starts_with("jobs:") => app_root().map(|root| cargo(&root, &["run", "--quiet", "--"], &args)),
         other => Err(format!("Unrecognized command \"{other}\"\n\n{USAGE}")),
     };
     if let Err(e) = result {

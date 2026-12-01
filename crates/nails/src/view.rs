@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use minijinja::value::{Kwargs, Rest};
 use minijinja::{AutoEscape, Environment, Error as TemplateError, ErrorKind, Value};
 
+use crate::app::AppState;
 use crate::controller::Ctx;
 use crate::error::Result;
 
@@ -82,16 +83,22 @@ fn arg_to_param(v: &Value) -> String {
 }
 
 /// Builds the template environment for one request.
-fn environment(ctx: &mut Ctx, state: Arc<Mutex<ViewState>>) -> Environment<'static> {
+fn environment(app: Arc<AppState>, host: String, token: String, state: Arc<Mutex<ViewState>>) -> Environment<'static> {
     let mut env = Environment::new();
-    env.set_loader(minijinja::path_loader(ctx.app.root.join("app/views")));
+    env.set_loader(minijinja::path_loader(app.root.join("app/views")));
     // JSON templates (the jbuilder equivalent) JSON-encode every `{{ value }}`.
-    env.set_auto_escape_callback(|name| if name.ends_with(".json.jinja") { AutoEscape::Json } else { AutoEscape::Html });
+    // Plain-text mail templates are not escaped at all.
+    env.set_auto_escape_callback(|name| {
+        if name.ends_with(".json.jinja") {
+            AutoEscape::Json
+        } else if name.ends_with(".text.jinja") {
+            AutoEscape::None
+        } else {
+            AutoEscape::Html
+        }
+    });
     env.set_keep_trailing_newline(true);
 
-    let token = if ctx.app.api_only { String::new() } else { ctx.csrf_token() };
-    let host = format!("http://{}", ctx.request.header("host").unwrap_or("localhost"));
-    let app = ctx.app.clone();
 
     // Route helpers: posts_path(), post_path(post), post_url(post, format="json") ...
     for name in app.routes.names().map(str::to_string).collect::<Vec<_>>() {
@@ -284,7 +291,9 @@ fn environment(ctx: &mut Ctx, state: Arc<Mutex<ViewState>>) -> Environment<'stat
 /// the "Rendered ..." log lines for partials.
 pub(crate) fn render_page(ctx: &mut Ctx, template: &str, locals: Value) -> Result<(String, Vec<String>)> {
     let state = Arc::new(Mutex::new(ViewState::default()));
-    let env = environment(ctx, state);
+    let token = if ctx.app.api_only { String::new() } else { ctx.csrf_token() };
+    let host = format!("http://{}", ctx.request.header("host").unwrap_or("localhost"));
+    let env = environment(ctx.app.clone(), host, token, state);
 
     let mut vars: BTreeMap<String, Value> = BTreeMap::new();
     vars.insert("flash".into(), Value::from_serialize(&ctx.flash_now));
@@ -311,5 +320,31 @@ pub(crate) fn render_page(ctx: &mut Ctx, template: &str, locals: Value) -> Resul
         Ok((env.get_template(&layout)?.render(&vars)?, vec![]))
     } else {
         Ok((body, vec![]))
+    }
+}
+
+/// Renders `app/views/{template}.{format}.jinja` for a mailer, inside
+/// `layouts/mailer.{format}.jinja` when present. None if the template is missing.
+pub(crate) fn render_mail(template: &str, format: &str, locals: &Value) -> Result<Option<String>> {
+    let app = crate::app::current().ok_or_else(|| crate::Error::Other("Mailers need a booted Nails application".into()))?.clone();
+    let name = format!("{template}.{format}.jinja");
+    if !app.root.join("app/views").join(&name).exists() {
+        return Ok(None);
+    }
+    let host = format!("http://{}", app.default_host);
+    let env = environment(app.clone(), host, String::new(), Arc::new(Mutex::new(ViewState::default())));
+    let mut vars: BTreeMap<String, Value> = BTreeMap::new();
+    if let Ok(keys) = locals.try_iter() {
+        for key in keys {
+            vars.insert(key.to_string(), locals.get_item(&key).unwrap_or(Value::UNDEFINED));
+        }
+    }
+    let body = env.get_template(&name)?.render(&vars)?;
+    let layout = format!("layouts/mailer.{format}.jinja");
+    if app.root.join("app/views").join(&layout).exists() {
+        vars.insert("yield".into(), if format == "html" { safe(body) } else { Value::from(body) });
+        Ok(Some(env.get_template(&layout)?.render(&vars)?))
+    } else {
+        Ok(Some(body))
     }
 }

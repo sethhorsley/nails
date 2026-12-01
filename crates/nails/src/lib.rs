@@ -12,6 +12,8 @@
 pub mod app;
 pub mod controller;
 pub mod error;
+pub mod jobs;
+pub mod mailer;
 pub mod migration;
 pub mod params;
 pub mod record;
@@ -22,6 +24,8 @@ pub mod view;
 pub use app::Application;
 pub use controller::{Controller, Ctx, Request, Response};
 pub use error::{Error, Result};
+pub use jobs::{Job, Jobs};
+pub use mailer::Mail;
 pub use migration::Migration;
 pub use minijinja::context;
 pub use nails_macros::Model;
@@ -61,13 +65,14 @@ pub mod health {
 /// Everything a controller or model file needs: `use nails::prelude::*;`
 pub mod prelude {
     pub use crate::{
-        Callbacks, Controller, Ctx, Date, DateTime, Error, Errors, Model, Params, Relation, Response, Result, Routes, ToParam, Validations,
-        context, transaction,
+        Callbacks, Controller, Ctx, Date, DateTime, Error, Errors, Job, Mail, Model, Params, Relation, Response, Result, Routes, ToParam,
+        Validations, context, transaction,
     };
 }
 
 #[doc(hidden)]
 pub mod __private {
     pub use rusqlite;
+    pub use serde_json;
     pub use serde;
 }

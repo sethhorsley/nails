@@ -12,6 +12,8 @@ Generators:
   model      NAME [field:type ...]   Model and migration
   migration  NAME [field:type ...]   Migration (CreateXs, AddXToYs, RemoveXFromYs)
   controller NAME [action ...]       Controller, views and GET routes
+  job        NAME                    Background job (perform_later)
+  mailer     NAME [action ...]       Mailer with HTML and text views
 
 Field types: string text integer float decimal boolean date datetime references";
 
@@ -25,6 +27,8 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         "model" => model(root, name, rest),
         "migration" => migration(root, name, rest),
         "controller" => controller(root, name, rest),
+        "job" => job(root, name),
+        "mailer" => mailer(root, name, rest),
         other => Err(format!("Could not find generator '{other}'.\n\n{USAGE}")),
     }
 }
@@ -296,6 +300,80 @@ fn controller(root: &Path, name: &str, actions: &[String]) -> Result<(), String>
             root,
             &format!("app/views/{snake}/{action}.html.jinja"),
             &format!("<h1>{class}#{action}</h1>\n<p>Find me in app/views/{snake}/{action}.html.jinja</p>\n"),
+        )?;
+    }
+    Ok(())
+}
+
+/// Apps generated before jobs and mailers existed get the wiring on first use.
+fn ensure_app_module(root: &Path, module: &str, mod_template: &str) -> Result<(), String> {
+    create_file(root, &format!("app/{module}/mod.rs"), mod_template)?;
+    append_line(root, "app/mod.rs", &format!("pub mod {module};"))
+}
+
+fn job(root: &Path, name: &str) -> Result<(), String> {
+    let base = cruet::to_snake_case(name.trim_end_matches("Job"));
+    let class = cruet::to_pascal_case(&base);
+    let file = format!("{base}_job");
+    ensure_app_module(root, "jobs", crate::templates::app::JOBS_MOD)?;
+
+    // Wire the registry into main.rs and serde into Cargo.toml if missing.
+    let main_path = root.join("src/main.rs");
+    let main = std::fs::read_to_string(&main_path).map_err(|e| e.to_string())?;
+    if !main.contains(".jobs(") {
+        let updated = main.replacen(".routes(routes::draw)", ".routes(routes::draw)\n        .jobs(app::jobs::register)", 1);
+        std::fs::write(&main_path, updated).map_err(|e| e.to_string())?;
+    }
+    let cargo_path = root.join("Cargo.toml");
+    let cargo = std::fs::read_to_string(&cargo_path).map_err(|e| e.to_string())?;
+    if !cargo.contains("\nserde") {
+        let updated = cargo.replacen("[dependencies]\n", "[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\n", 1);
+        std::fs::write(&cargo_path, updated).map_err(|e| e.to_string())?;
+    }
+
+    println!("      \x1b[1;32minvoke\x1b[0m  job");
+    create_file(root, &format!("app/jobs/{file}.rs"), &t::JOB.replace("__CLASS__", &class))?;
+    let mod_path = root.join("app/jobs/mod.rs");
+    let jobs_mod = std::fs::read_to_string(&mod_path).map_err(|e| e.to_string())?;
+    let register = format!("    j.register::<{class}Job>();\n");
+    if !jobs_mod.contains(register.trim()) {
+        let anchor = "pub fn register(j: &mut Jobs) {\n";
+        let updated = jobs_mod.replacen(anchor, &format!("{anchor}{register}"), 1);
+        std::fs::write(&mod_path, updated).map_err(|e| e.to_string())?;
+    }
+    append_line(root, "app/jobs/mod.rs", &format!("pub mod {file};"))?;
+    append_line(root, "app/jobs/mod.rs", &format!("pub use {file}::{class}Job;"))
+}
+
+fn mailer(root: &Path, name: &str, actions: &[String]) -> Result<(), String> {
+    let base = cruet::to_snake_case(name.trim_end_matches("Mailer"));
+    let class = cruet::to_pascal_case(&base);
+    let file = format!("{base}_mailer");
+    ensure_app_module(root, "mailers", crate::templates::app::MAILERS_MOD)?;
+    create_file(root, "app/views/layouts/mailer.html.jinja", crate::templates::app::MAILER_LAYOUT_HTML)?;
+    create_file(root, "app/views/layouts/mailer.text.jinja", crate::templates::app::MAILER_LAYOUT_TEXT)?;
+
+    let mut fns = String::new();
+    for action in actions {
+        fns.push_str(&format!(
+            "    // Subject defaults to {:?}.\n    pub fn {action}() -> Mail {{\n        let greeting = \"Hi\";\n        Mail::new(\"{file}/{action}\").to(\"to@example.org\").with(context! {{ greeting }})\n    }}\n\n",
+            cruet::to_sentence_case(action)
+        ));
+    }
+    println!("      \x1b[1;32minvoke\x1b[0m  mailer");
+    create_file(root, &format!("app/mailers/{file}.rs"), &t::MAILER.replace("__CLASS__", &class).replace("__ACTIONS__", &format!("{}\n", fns.trim_end())))?;
+    append_line(root, "app/mailers/mod.rs", &format!("pub mod {file};"))?;
+    append_line(root, "app/mailers/mod.rs", &format!("pub use {file}::{class}Mailer;"))?;
+    for action in actions {
+        create_file(
+            root,
+            &format!("app/views/{file}/{action}.html.jinja"),
+            &format!("<h1>{class}#{action}</h1>\n\n<p>\n  {{{{ greeting }}}}, find me in app/views/{file}/{action}.html.jinja\n</p>\n"),
+        )?;
+        create_file(
+            root,
+            &format!("app/views/{file}/{action}.text.jinja"),
+            &format!("{class}#{action}\n\n{{{{ greeting }}}}, find me in app/views/{file}/{action}.text.jinja\n"),
         )?;
     }
     Ok(())

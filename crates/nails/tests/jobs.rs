@@ -1,0 +1,80 @@
+//! The SQLite-backed job queue: enqueue, work off, retries and scheduling.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use nails::prelude::*;
+use nails::{Jobs, record::with_connection};
+use serde::{Deserialize, Serialize};
+
+static PERFORMED: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Serialize, Deserialize)]
+struct CountJob {
+    by: usize,
+}
+
+impl Job for CountJob {
+    fn perform(&self) -> Result<()> {
+        PERFORMED.fetch_add(self.by, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct FlakyJob;
+
+impl Job for FlakyJob {
+    fn max_attempts() -> u32 {
+        2
+    }
+
+    fn perform(&self) -> Result<()> {
+        Err(Error::Other("upstream timeout".into()))
+    }
+}
+
+fn job_state(id: i64) -> (i64, bool, bool) {
+    with_connection(|c| {
+        Ok(c.query_row("SELECT attempts, finished_at IS NOT NULL, failed_at IS NOT NULL FROM nails_jobs WHERE id = ?", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn job_queue() {
+    let db = std::env::temp_dir().join(format!("nails_jobs_{}.sqlite3", std::process::id()));
+    let _ = std::fs::remove_file(&db);
+    nails::record::establish_connection(&db);
+    let mut jobs = Jobs::default();
+    jobs.register::<CountJob>().register::<FlakyJob>();
+    nails::jobs::install(jobs);
+
+    // perform_later waits for a worker; work_off runs it
+    let id = CountJob { by: 3 }.perform_later().unwrap();
+    assert_eq!(PERFORMED.load(Ordering::SeqCst), 0);
+    assert_eq!(nails::jobs::work_off().unwrap(), 1);
+    assert_eq!(PERFORMED.load(Ordering::SeqCst), 3);
+    assert_eq!(job_state(id), (1, true, false));
+
+    // perform_now runs inline without touching the queue
+    CountJob { by: 1 }.perform_now().unwrap();
+    assert_eq!(PERFORMED.load(Ordering::SeqCst), 4);
+
+    // scheduled jobs wait until they are due
+    let later = CountJob { by: 100 }.perform_later_in(Duration::from_secs(3600)).unwrap();
+    assert_eq!(nails::jobs::work_off().unwrap(), 0);
+    assert_eq!(job_state(later), (0, false, false));
+
+    // failures retry with backoff until max_attempts, then fail for good
+    let flaky = FlakyJob.perform_later().unwrap();
+    assert_eq!(nails::jobs::work_off().unwrap(), 1);
+    assert_eq!(job_state(flaky), (1, false, false), "rescheduled, not failed");
+    with_connection(|c| Ok(c.execute("UPDATE nails_jobs SET scheduled_at = '2000-01-01 00:00:00' WHERE id = ?", [flaky])?)).unwrap();
+    assert_eq!(nails::jobs::work_off().unwrap(), 1);
+    assert_eq!(job_state(flaky), (2, false, true));
+
+    let _ = std::fs::remove_file(&db);
+}

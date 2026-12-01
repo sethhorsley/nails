@@ -9,6 +9,7 @@ edition = "2024"
 
 [dependencies]
 nails = { path = "__NAILS_PATH__" }
+serde = { version = "1", features = ["derive"] }
 
 # Keeps this app out of any enclosing Cargo workspace.
 [workspace]
@@ -47,13 +48,42 @@ mod seeds;
 fn main() {
     nails::Application::new("__APP__")
         .routes(routes::draw)
+        .jobs(app::jobs::register)
         .migrations(migrate::all())
         .seeds(seeds::run)
         .run();
 }
 "##;
 
-    pub const APP_MOD: &str = "pub mod controllers;\npub mod models;\n";
+    pub const APP_MOD: &str = "pub mod controllers;\npub mod jobs;\npub mod mailers;\npub mod models;\n";
+
+    pub const JOBS_MOD: &str = r##"// Jobs are added here by `nails generate job`. Workers only run jobs
+// registered below.
+use nails::Jobs;
+
+#[allow(unused_variables)]
+pub fn register(j: &mut Jobs) {
+}
+"##;
+
+    pub const MAILERS_MOD: &str = "// Mailers are added here by `nails generate mailer`.\n";
+
+    pub const MAILER_LAYOUT_HTML: &str = r##"<!DOCTYPE html>
+<html>
+  <head>
+    <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+    <style>
+      /* Email styles need to be inline */
+    </style>
+  </head>
+
+  <body>
+    {{ yield }}
+  </body>
+</html>
+"##;
+
+    pub const MAILER_LAYOUT_TEXT: &str = "{{ yield }}\n";
 
     pub const CONTROLLERS_MOD: &str = "// Controllers are added here by `nails generate`.\n";
 
@@ -440,6 +470,35 @@ __ATTRIBUTES__  "created_at": {{ __SINGULAR__.created_at }},
   "updated_at": {{ __SINGULAR__.updated_at }},
   "url": {{ __SINGULAR___url(__SINGULAR__, format="json") }}
 }"##;
+
+    pub const JOB: &str = r##"use nails::prelude::*;
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+pub struct __CLASS__Job {
+    // The job's arguments, stored as JSON: `pub post_id: i64,`
+}
+
+impl Job for __CLASS__Job {
+    // queue_as :default
+    fn queue() -> &'static str {
+        "default"
+    }
+
+    fn perform(&self) -> Result<()> {
+        // Do something later
+        Ok(())
+    }
+}
+"##;
+
+    pub const MAILER: &str = r##"use nails::prelude::*;
+
+pub struct __CLASS__Mailer;
+
+impl __CLASS__Mailer {
+__ACTIONS__}
+"##;
 
     pub const PLAIN_CONTROLLER: &str = r##"use nails::prelude::*;
 

@@ -4,13 +4,14 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use axum::extract::{ConnectInfo, State};
 
 use crate::controller::{Ctx, Request, Response};
 use crate::error::Error;
+use crate::jobs::Jobs;
 use crate::migration::{self, Migration};
 use crate::params::Params;
 use crate::routing::Routes;
@@ -24,6 +25,8 @@ pub struct AppState {
     pub routes: Routes,
     /// `config.api_only = true`: no sessions, cookies, CSRF or layouts.
     pub api_only: bool,
+    /// `default_url_options[:host]` for mailers: `APP_HOST`, else `localhost:3000`.
+    pub default_host: String,
     secret: Vec<u8>,
 }
 
@@ -33,18 +36,26 @@ impl AppState {
     }
 }
 
+static CURRENT: OnceLock<Arc<AppState>> = OnceLock::new();
+
+/// `Rails.application`, once booted.
+pub fn current() -> Option<&'static Arc<AppState>> {
+    CURRENT.get()
+}
+
 /// The application, configured in `src/main.rs`.
 pub struct Application {
     name: String,
     routes: Routes,
     migrations: Vec<Migration>,
     seeds: Option<fn() -> crate::Result<()>>,
+    jobs: Option<fn(&mut Jobs)>,
     api_only: bool,
 }
 
 impl Application {
     pub fn new(name: &str) -> Self {
-        Self { name: name.to_string(), routes: Routes::new(), migrations: vec![], seeds: None, api_only: false }
+        Self { name: name.to_string(), routes: Routes::new(), migrations: vec![], seeds: None, jobs: None, api_only: false }
     }
 
     /// `Rails.application.routes.draw do ... end`
@@ -70,6 +81,12 @@ impl Application {
         self
     }
 
+    /// The job classes workers may run: `app/jobs/mod.rs`'s `register`.
+    pub fn jobs(mut self, register: fn(&mut Jobs)) -> Self {
+        self.jobs = Some(register);
+        self
+    }
+
     /// Parses the command line, like `bin/rails`.
     pub fn run(self) {
         let args: Vec<String> = std::env::args().skip(1).collect();
@@ -79,13 +96,38 @@ impl Application {
         crate::record::establish_connection(&db);
 
         let command = args.first().map(String::as_str).unwrap_or("server");
+        let serving = matches!(command, "server" | "s");
+        let port = flag(&args, &["-p", "--port"]).or_else(|| std::env::var("PORT").ok()).unwrap_or_else(|| "3000".into());
+
+        let mut jobs = Jobs::default();
+        if let Some(register) = self.jobs {
+            register(&mut jobs);
+        }
+        crate::jobs::install(jobs);
+
+        let state = Arc::new(AppState {
+            name: self.name.clone(),
+            secret: if serving { secret_key_base(&root, &env) } else { vec![] },
+            root: root.clone(),
+            env: env.clone(),
+            routes: self.routes,
+            api_only: self.api_only,
+            default_host: std::env::var("APP_HOST").unwrap_or_else(|_| format!("localhost:{port}")),
+        });
+        let _ = CURRENT.set(state.clone());
+
         let result = match command {
             "server" | "s" => {
-                let port = flag(&args, &["-p", "--port"]).or_else(|| std::env::var("PORT").ok()).unwrap_or_else(|| "3000".into());
                 let bind = flag(&args, &["-b", "--binding"]).unwrap_or_else(|| "127.0.0.1".into());
-                self.serve(root, env, &bind, &port);
+                serve(state, &bind, &port);
                 Ok(())
             }
+            "jobs" => {
+                println!("=> Nails job worker started in {env} (Ctrl-C to stop)");
+                crate::jobs::work(std::time::Duration::from_secs(1));
+            }
+            "jobs:status" => crate::jobs::status(),
+            "jobs:work_off" => crate::jobs::work_off().map(|n| println!("Performed {n} job(s)")),
             "db:migrate" => migration::migrate(&self.migrations).and_then(|_| migration::dump_schema(&root.join("db/schema.sql"))),
             "db:rollback" => {
                 let steps = step_arg(&args);
@@ -105,11 +147,13 @@ impl Application {
                 Ok(())
             }
             "routes" => {
-                print!("{}", self.routes.table());
+                print!("{}", state.routes.table());
                 Ok(())
             }
             other => {
-                eprintln!("Unrecognized command \"{other}\"\n\nCommands: server, db:migrate, db:rollback, db:migrate:status, db:schema:dump, db:seed, db:prepare, db:drop, routes");
+                eprintln!(
+                    "Unrecognized command \"{other}\"\n\nCommands: server, jobs, jobs:status, jobs:work_off, db:migrate, db:rollback, db:migrate:status, db:schema:dump, db:seed, db:prepare, db:drop, routes"
+                );
                 std::process::exit(1);
             }
         };
@@ -118,35 +162,42 @@ impl Application {
             std::process::exit(1);
         }
     }
+}
 
-    fn serve(self, root: PathBuf, env: String, bind: &str, port: &str) {
-        let secret = secret_key_base(&root, &env);
-        let state = Arc::new(AppState { name: self.name.clone(), root, env: env.clone(), routes: self.routes, api_only: self.api_only, secret });
-        let addr: SocketAddr = format!("{bind}:{port}").parse().expect("valid bind address");
+fn serve(state: Arc<AppState>, bind: &str, port: &str) {
+    let addr: SocketAddr = format!("{bind}:{port}").parse().expect("valid bind address");
+    let env = state.env.clone();
 
-        println!("=> Booting Nails");
-        println!("=> Nails {} application starting in {env} http://{addr}", crate::VERSION);
-        println!("=> Run `nails server --help` for more startup options");
+    println!("=> Booting Nails");
+    println!("=> Nails {} application starting in {env} http://{addr}", crate::VERSION);
+    println!("=> Run `nails server --help` for more startup options");
 
-        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
-        runtime.block_on(async move {
-            let app = axum::Router::new().fallback(handle).with_state(state);
-            let listener = match tokio::net::TcpListener::bind(addr).await {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("Address already in use or unavailable - bind(2) for \"{addr}\": {e}");
-                    std::process::exit(1);
-                }
-            };
-            println!("* Listening on http://{addr}");
-            println!("Use Ctrl-C to stop");
-            let shutdown = async {
-                let _ = tokio::signal::ctrl_c().await;
-                println!("\n- Gracefully stopping, waiting for requests to finish\n- Goodbye!");
-            };
-            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown).await.expect("server");
-        });
+    // Like SOLID_QUEUE_IN_PUMA: run a job worker inside the server in
+    // development, or anywhere NAILS_JOBS_IN_SERVER=1.
+    let in_server = std::env::var("NAILS_JOBS_IN_SERVER").map(|v| v == "1").unwrap_or(env == "development");
+    if in_server {
+        crate::jobs::spawn_worker();
+        println!("* Job worker running in-process");
     }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+    runtime.block_on(async move {
+        let app = axum::Router::new().fallback(handle).with_state(state);
+        let listener = match tokio::net::TcpListener::bind(addr).await {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("Address already in use or unavailable - bind(2) for \"{addr}\": {e}");
+                std::process::exit(1);
+            }
+        };
+        println!("* Listening on http://{addr}");
+        println!("Use Ctrl-C to stop");
+        let shutdown = async {
+            let _ = tokio::signal::ctrl_c().await;
+            println!("\n- Gracefully stopping, waiting for requests to finish\n- Goodbye!");
+        };
+        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown).await.expect("server");
+    });
 }
 
 fn flag(args: &[String], names: &[&str]) -> Option<String> {
@@ -289,6 +340,13 @@ fn dispatch(app: Arc<AppState>, request: Request, body: Vec<u8>) -> Response {
         && let Some(m) = params.get("_method")
     {
         verb = m.to_uppercase();
+    }
+
+    if app.env == "development"
+        && let Some(resp) = crate::mailer::inbox(&app.root, &path)
+    {
+        crate::log(format!("Completed {} {} in {}ms", resp.status, status_text(resp.status), started.elapsed().as_millis()));
+        return resp;
     }
 
     let Some((route, path_params)) = app.routes.recognize(&verb, &path) else {
