@@ -368,6 +368,33 @@ impl IntegrationTest {
         assert!(self.body().contains(text), "Expected response body to include {text:?}\n{}", self.excerpt());
     }
 
+    fn select(&self, css: &str) -> Vec<String> {
+        let selector = scraper::Selector::parse(css).unwrap_or_else(|e| panic!("invalid CSS selector {css:?}: {e}"));
+        let html = scraper::Html::parse_document(&self.body());
+        html.select(&selector).map(|el| el.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")).collect()
+    }
+
+    /// `assert_select "h1"`: at least one element matches `css`.
+    #[track_caller]
+    pub fn assert_select(&self, css: &str) {
+        assert!(!self.select(css).is_empty(), "Expected at least 1 element matching {css:?}, found 0\n{}", self.excerpt());
+    }
+
+    /// `assert_select "li", count: 2`
+    #[track_caller]
+    pub fn assert_select_count(&self, css: &str, n: usize) {
+        let found = self.select(css).len();
+        assert_eq!(found, n, "Expected exactly {n} elements matching {css:?}, found {found}\n{}", self.excerpt());
+    }
+
+    /// `assert_select "h1", "Posts"`: some match has exactly this text
+    /// (whitespace collapsed, like Rails).
+    #[track_caller]
+    pub fn assert_select_text(&self, css: &str, text: &str) {
+        let texts = self.select(css);
+        assert!(texts.iter().any(|t| t == text), "Expected an element matching {css:?} with text {text:?}, found {texts:?}");
+    }
+
     /// `follow_redirect!`
     pub fn follow_redirect(&mut self) -> &Response {
         let location = self.response().headers.iter().find(|(k, _)| k == "location").map(|(_, v)| v.clone()).expect("not a redirect");

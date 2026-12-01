@@ -49,6 +49,7 @@ controller and model code, no `.await`.
 | `bin/rails test`                       | `nails test` (each test: own in-memory DB, rolled back) |
 | `test/fixtures/posts.yml`, `posts(:one)` | same YAML, `fixture::<Post>("one")` (same ids as Rails) |
 | `get posts_url; assert_response :success` | `t.get(&t.path("posts")); t.assert_response("success")` |
+| `assert_select "h1", "Posts"`, `count: 2` | `t.assert_select_text("h1", "Posts")`, `t.assert_select_count("li", 2)` |
 | `assert_difference("Post.count") { }`  | `assert_difference(\|\| Post::count().unwrap(), 1, \|\| { ... })` |
 | `assert_enqueued_jobs`, `assert_emails` | same names, plus `perform_enqueued_jobs()`        |
 | `bin/rails server` (code reloading)    | `nails server`: rebuilds and restarts on `.rs` changes; compile errors show in the browser |
@@ -75,4 +76,4 @@ controller and model code, no `.await`.
 
 Polymorphic associations, `<<` on through associations, Action Cable,
 Active Storage, a stateful console, Postgres/MySQL,
-system tests (browser), `assert_select`, and Kamal deploys.
+system tests (browser), and Kamal deploys.
