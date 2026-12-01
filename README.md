@@ -2,7 +2,7 @@
 
 Nails brings Rails 8.1 conventions to Rust. You get the same app layout, the same
 generators, the same REST routes and the same scaffold output. Under the hood
-it uses axum and tokio for HTTP, rusqlite for the database and minijinja for
+it uses axum and tokio for HTTP, SQLite or Postgres for the database and minijinja for
 templates. Your own code stays synchronous, like Rails: models and controllers
 are plain functions with no `.await`. Views are `.html.jinja` files.
 
@@ -141,6 +141,30 @@ use Jinja call syntax. This is the scaffold's `index.html.jinja`:
 
 {{ link_to("New post", new_post_path()) }}
 ```
+
+### Databases
+
+Apps use SQLite by default (`storage/<env>.sqlite3`). For Postgres, turn on
+the feature and add `config/database.yml`, as in Rails:
+
+```toml
+nails = { path = "...", features = ["postgres"] }
+```
+
+```yaml
+default: &default
+  adapter: postgresql
+  host: localhost
+
+development:
+  <<: *default
+  database: blog_development
+```
+
+`DATABASE_URL` overrides the file, for example in production. Then
+`nails db:create` and `nails db:migrate`. On Postgres, migrations create
+`bigserial` ids, `bigint` references, `timestamp(6)` and `numeric` columns,
+and `db/schema.sql` comes from `pg_dump`, like Rails' `structure.sql`.
 
 ### Tests
 
@@ -291,14 +315,19 @@ Generators: `scaffold`, `model`, `migration`, `controller`, `job`, `mailer`,
 - Action Cable and Active Storage
 - A console that keeps variables between lines
 - Kamal deploys
-
-SQLite is the only database for now.
+- MySQL
+- Running an app's test suite on Postgres (it uses in-memory SQLite for now)
+- `nails dbconsole` for Postgres
 
 ## Working on Nails
 
 ```sh
 cargo test --workspace                    # framework, macros and CLI
 cargo test -p nails --features system-tests   # adds the headless Chrome code
+
+# Against a real Postgres (the database is dropped and recreated):
+NAILS_TEST_DATABASE_URL=postgres://postgres@localhost/nails_test \
+  cargo test -p nails --features postgres --test postgres
 ```
 
 System tests look for Chrome on the usual paths. Set `CHROME_PATH` to point at
