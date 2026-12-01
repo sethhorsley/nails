@@ -45,6 +45,11 @@ controller and model code, no `.await`.
 | `get posts_url; assert_response :success` | `t.get(&t.path("posts")); t.assert_response("success")` |
 | `assert_difference("Post.count") { }`  | `assert_difference(\|\| Post::count().unwrap(), 1, \|\| { ... })` |
 | `assert_enqueued_jobs`, `assert_emails` | same names, plus `perform_enqueued_jobs()`        |
+| `bin/rails server` (code reloading)    | `nails server`: rebuilds and restarts on `.rs` changes; compile errors show in the browser |
+| `bin/rails runner "Post.count"`        | `nails runner 'Post::count()?'`                    |
+| `bin/rails generate script backfill`   | `nails g script backfill` → `nails runner script/backfill.rs` |
+| `bin/rails console`                    | `nails console` (one expression per line, no saved variables) |
+| `bin/rails dbconsole`                  | `nails dbconsole` (sqlite3)                        |
 | `app/views/posts/index.html.erb`       | `app/views/posts/index.html.jinja`                 |
 | `<%= yield %>` / `content_for :title`  | `{{ yield }}` / `{{ content_for("title", "...") }}` |
 | `link_to`, `button_to`, `form_with`    | same names, Jinja call syntax                      |
@@ -59,5 +64,5 @@ controller and model code, no `.await`.
 ## Not built yet
 
 `has_one`, `has_many :through`, eager loading (`includes`), Action Cable,
-Active Storage, encrypted credentials, the console, code reloading, Postgres/MySQL,
+Active Storage, encrypted credentials, a stateful console, Postgres/MySQL,
 system tests (browser), `assert_select`, and Kamal deploys. Session cookies are signed, not encrypted.

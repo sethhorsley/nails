@@ -14,6 +14,7 @@ Generators:
   controller NAME [action ...]       Controller, views and GET routes
   job        NAME                    Background job (perform_later)
   mailer     NAME [action ...]       Mailer with HTML and text views
+  script     NAME                    One-off script in script/ (nails runner script/NAME.rs)
 
 Field types: string text integer float decimal boolean date datetime references";
 
@@ -29,6 +30,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         "controller" => controller(root, name, rest),
         "job" => job(root, name),
         "mailer" => mailer(root, name, rest),
+        "script" => crate::runner::generate_script(root, name),
         other => Err(format!("Could not find generator '{other}'.\n\n{USAGE}")),
     }
 }
@@ -219,18 +221,11 @@ fn is_api(root: &Path) -> bool {
     std::fs::read_to_string(application_file(root)).is_ok_and(|m| m.contains(".api_only()"))
 }
 
-fn package_name(root: &Path) -> Result<String, String> {
-    let cargo = std::fs::read_to_string(root.join("Cargo.toml")).map_err(|e| e.to_string())?;
-    cargo
-        .lines()
-        .find_map(|l| l.strip_prefix("name = ").map(|v| v.trim_matches('"').replace('-', "_")))
-        .ok_or_else(|| "Cargo.toml has no package name".into())
-}
 
 /// Makes sure the app has a test suite. Apps from before Nails had tests keep
 /// everything in src/main.rs; split that into src/lib.rs so tests can link it.
 fn ensure_test_setup(root: &Path) -> Result<(), String> {
-    let app = package_name(root)?;
+    let app = crate::package_name(root)?;
     let fill = |s: &str| s.replace("__APP__", &app);
     if !root.join("src/lib.rs").exists() {
         let main = std::fs::read_to_string(root.join("src/main.rs")).map_err(|e| e.to_string())?;

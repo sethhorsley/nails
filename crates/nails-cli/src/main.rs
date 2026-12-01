@@ -1,8 +1,10 @@
 //! The `nails` command: `nails new`, `nails generate`, and everything else
 //! forwarded to the app binary (`cargo run -- <command>`), like `bin/rails`.
 
+mod dev;
 mod generate;
 mod new;
+mod runner;
 mod templates;
 
 use std::path::{Path, PathBuf};
@@ -15,7 +17,11 @@ const USAGE: &str = "Usage:
 
 Inside an application:
   nails generate GENERATOR [args] (g)        scaffold, model, controller, migration, job, mailer
-  nails server [-p PORT] [-b IP]   (s)       Start the server
+  nails server [-p PORT] [-b IP]   (s)       Start the server (rebuilds on change in development;
+                                             --no-reload to skip)
+  nails console                    (c)       Evaluate Rust expressions against the app
+  nails runner 'CODE' | script/X.rs  (r)     Run code or a script with the app booted
+  nails dbconsole                  (db)      Open sqlite3 on the database
   nails db:migrate                           Run pending migrations
   nails db:rollback [STEP=n]                 Revert the last migration(s)
   nails db:migrate:status                    Show migration status
@@ -45,7 +51,18 @@ fn main() {
             Ok(())
         }
         "test" | "t" => app_root().map(|root| cargo(&root, &["test"], &[])),
-        "server" | "s" | "routes" | "jobs" => app_root().map(|root| cargo(&root, &["run", "--quiet", "--"], &args)),
+        "server" | "s" => app_root().and_then(|root| {
+            let production = std::env::var("NAILS_ENV").is_ok_and(|e| e != "development");
+            if production || rest.iter().any(|a| a == "--no-reload") {
+                let args: Vec<String> = args.iter().filter(|a| *a != "--no-reload").cloned().collect();
+                cargo(&root, &["run", "--quiet", "--"], &args);
+            }
+            dev::server(&root, &args)
+        }),
+        "console" | "c" => app_root().and_then(|root| runner::console(&root)),
+        "runner" | "r" => app_root().and_then(|root| runner::runner(&root, rest)),
+        "dbconsole" | "db" => app_root().and_then(|root| runner::dbconsole(&root)),
+        "routes" | "jobs" => app_root().map(|root| cargo(&root, &["run", "--quiet", "--"], &args)),
         c if c.starts_with("db:") || c.starts_with("jobs:") => app_root().map(|root| cargo(&root, &["run", "--quiet", "--"], &args)),
         other => Err(format!("Unrecognized command \"{other}\"\n\n{USAGE}")),
     };
@@ -75,6 +92,15 @@ fn cargo(root: &Path, cargo_args: &[&str], app_args: &[String]) {
         exit(1)
     });
     exit(status.code().unwrap_or(1));
+}
+
+/// The app's crate name, from Cargo.toml.
+pub fn package_name(root: &Path) -> Result<String, String> {
+    let cargo = std::fs::read_to_string(root.join("Cargo.toml")).map_err(|e| e.to_string())?;
+    cargo
+        .lines()
+        .find_map(|l| l.strip_prefix("name = ").map(|v| v.trim_matches('"').replace('-', "_")))
+        .ok_or_else(|| "Cargo.toml has no package name".into())
 }
 
 /// Where the `nails` crate lives, for the generated app's Cargo.toml.

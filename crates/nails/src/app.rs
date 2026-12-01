@@ -118,17 +118,12 @@ impl Application {
         CURRENT.get().cloned().unwrap_or(state)
     }
 
-    /// Parses the command line, like `bin/rails`.
-    pub fn run(self) {
-        let args: Vec<String> = std::env::args().skip(1).collect();
+    /// Connects the database, installs jobs and sets `Rails.application`.
+    fn prepare(&mut self, serving: bool, port: &str) -> (Arc<AppState>, PathBuf) {
         let root = std::env::current_dir().expect("current directory");
         let env = std::env::var("NAILS_ENV").unwrap_or_else(|_| "development".into());
         let db = std::env::var("DATABASE_PATH").map(PathBuf::from).unwrap_or_else(|_| root.join(format!("storage/{env}.sqlite3")));
         crate::record::establish_connection(&db);
-
-        let command = args.first().map(String::as_str).unwrap_or("server");
-        let serving = matches!(command, "server" | "s");
-        let port = flag(&args, &["-p", "--port"]).or_else(|| std::env::var("PORT").ok()).unwrap_or_else(|| "3000".into());
 
         let mut jobs = Jobs::default();
         if let Some(register) = self.jobs {
@@ -139,13 +134,31 @@ impl Application {
         let state = Arc::new(AppState {
             name: self.name.clone(),
             secret: if serving { secret_key_base(&root, &env) } else { vec![] },
-            root: root.clone(),
-            env: env.clone(),
-            routes: self.routes,
+            root,
+            env,
+            routes: std::mem::take(&mut self.routes),
             api_only: self.api_only,
             default_host: std::env::var("APP_HOST").unwrap_or_else(|_| format!("localhost:{port}")),
         });
         let _ = CURRENT.set(state.clone());
+        (CURRENT.get().cloned().unwrap_or(state), db)
+    }
+
+    /// Boots the app without running a command, for scripts and the console
+    /// (`bin/rails runner`): models, mailers and jobs work afterwards.
+    pub fn boot(mut self) -> Arc<AppState> {
+        self.prepare(false, "3000").0
+    }
+
+    /// Parses the command line, like `bin/rails`.
+    pub fn run(mut self) {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let command = args.first().map(String::as_str).unwrap_or("server");
+        let serving = matches!(command, "server" | "s");
+        let port = flag(&args, &["-p", "--port"]).or_else(|| std::env::var("PORT").ok()).unwrap_or_else(|| "3000".into());
+        let (state, db) = self.prepare(serving, &port);
+        let root = state.root.clone();
+        let env = state.env.clone();
 
         let result = match command {
             "server" | "s" => {
