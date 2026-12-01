@@ -22,6 +22,8 @@ pub mod params;
 pub mod record;
 pub mod routing;
 pub mod session;
+#[cfg(feature = "system-tests")]
+pub mod system_testing;
 pub mod testing;
 pub mod view;
 

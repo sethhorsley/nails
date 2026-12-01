@@ -32,7 +32,8 @@ Inside an application:
   nails routes                               List all routes
   nails jobs                                 Run a background job worker
   nails jobs:status | jobs:work_off          Show queue counts / run due jobs once
-  nails test                                 Run the test suite (cargo test)
+  nails test                                 Run the test suite (except system tests)
+  nails test:system                          Run the system tests in test/system (headless Chrome)
   nails version (-v)                         Show the Nails version";
 
 fn main() {
@@ -53,7 +54,14 @@ fn main() {
             println!("{USAGE}");
             Ok(())
         }
-        "test" | "t" => app_root().map(|root| cargo(&root, &["test"], &[])),
+        "test" | "t" => app_root().map(|root| cargo(&root, &["test", "--test", "test"], rest)),
+        "test:system" => app_root().and_then(|root| {
+            if !root.join("test/system/main.rs").exists() {
+                return Err("No system tests yet. Create one with `nails g system_test NAME`.".into());
+            }
+            cargo(&root, &["test", "--test", "system"], rest);
+            Ok(())
+        }),
         "server" | "s" => app_root().and_then(|root| {
             let production = std::env::var("NAILS_ENV").is_ok_and(|e| e != "development");
             if production || rest.iter().any(|a| a == "--no-reload") {

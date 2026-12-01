@@ -106,6 +106,26 @@ impl Application {
             crate::jobs::ensure_table()?;
             crate::testing::load_fixtures(&fixtures)
         });
+        self.test_state(root)
+    }
+
+    /// Boots the app for system tests: the browser's requests run on server
+    /// threads, so they share a file database (`tmp/system_test.sqlite3`),
+    /// created fresh each run. Fixtures load per test, not per connection.
+    #[cfg(feature = "system-tests")]
+    pub(crate) fn boot_for_system_test(self) -> Arc<AppState> {
+        let root = std::env::current_dir().expect("current directory");
+        crate::log_to_file(root.join("log/test.log"));
+        let db = root.join("tmp/system_test.sqlite3");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+        crate::record::establish_connection(&db);
+        migration::migrate(&self.migrations).and_then(|_| crate::jobs::ensure_table()).expect("load schema into the system test database");
+        self.test_state(root)
+    }
+
+    fn test_state(self, root: PathBuf) -> Arc<AppState> {
         let mut jobs = Jobs::default();
         if let Some(register) = self.jobs {
             register(&mut jobs);
@@ -252,6 +272,24 @@ fn serve(state: Arc<AppState>, bind: &str, port: &str) {
         };
         axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown).await.expect("server");
     });
+}
+
+/// Serves the app on a random local port from a background thread, for
+/// system tests. Runs until the test process exits.
+#[cfg(feature = "system-tests")]
+pub(crate) fn spawn_test_server(state: Arc<AppState>) -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the system test server");
+    let addr = listener.local_addr().expect("system test server address");
+    listener.set_nonblocking(true).expect("non-blocking listener");
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+            let app = axum::Router::new().fallback(handle).with_state(state);
+            let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+    });
+    addr
 }
 
 fn flag(args: &[String], names: &[&str]) -> Option<String> {

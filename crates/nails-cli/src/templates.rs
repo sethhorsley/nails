@@ -94,6 +94,26 @@ pub fn setup() -> TestTransaction {
 }
 "##;
 
+    pub const SYSTEM_TEST_MAIN: &str = r##"// System tests, run with `nails test:system`. Each drives headless Chrome
+// against the app on a random port, one test at a time.
+mod application_system_test_case;
+"##;
+
+    pub const APPLICATION_SYSTEM_TEST_CASE: &str = r##"// Shared setup for system tests, like test/application_system_test_case.rb.
+#![allow(dead_code, unused_imports)]
+
+pub use __APP__::app::models::*;
+pub use nails::prelude::*;
+pub use nails::system_testing::*;
+pub use nails::testing::{assert_difference, assert_no_difference, deliveries, fixture, fixture_id};
+
+/// A browser session (`ApplicationSystemTestCase`) on a fresh copy of the
+/// fixtures. A failing test saves a screenshot to tmp/screenshots/.
+pub fn browser() -> SystemTest {
+    SystemTest::new(__APP__::application)
+}
+"##;
+
     pub const TEST_MODELS_MOD: &str = "// Model tests are added here by `nails generate`.\n";
 
     pub const TEST_CONTROLLERS_MOD: &str = "// Controller tests are added here by `nails generate`.\n";
@@ -237,6 +257,17 @@ import "@hotwired/turbo"
 }
 
 pub mod scaffold {
+    pub const SYSTEM_TEST: &str = r##"use crate::application_system_test_case::*;
+
+// #[test]
+// fn visiting_the_index() {
+//     let t = browser();
+//     t.visit(&t.path("__PLURAL__"));
+//
+//     t.assert_selector_with_text("h1", "__HUMAN_PLURAL__");
+// }
+"##;
+
     pub const MODEL: &str = r##"use nails::prelude::*;
 
 // Every model is in scope, like Rails autoloading.

@@ -15,6 +15,7 @@ Generators:
   job        NAME                    Background job (perform_later)
   mailer     NAME [action ...]       Mailer with HTML and text views
   script     NAME                    One-off script in script/ (nails runner script/NAME.rs)
+  system_test NAME                   Browser test in test/system (nails test:system)
 
 Field types: string text integer float decimal boolean date datetime references";
 
@@ -31,6 +32,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         "job" => job(root, name),
         "mailer" => mailer(root, name, rest),
         "script" => crate::runner::generate_script(root, name),
+        "system_test" => system_test(root, name),
         other => Err(format!("Could not find generator '{other}'.\n\n{USAGE}")),
     }
 }
@@ -475,4 +477,35 @@ fn mailer(root: &Path, name: &str, actions: &[String]) -> Result<(), String> {
         )?;
     }
     Ok(())
+}
+
+/// `rails g system_test users`. The first one also sets up test/system and
+/// turns on nails' `system-tests` feature for the app's tests.
+fn system_test(root: &Path, name: &str) -> Result<(), String> {
+    ensure_test_setup(root)?;
+    let app = crate::package_name(root)?;
+    let cargo_path = root.join("Cargo.toml");
+    let cargo = std::fs::read_to_string(&cargo_path).map_err(|e| e.to_string())?;
+    if !cargo.contains("test/system/main.rs") {
+        let nails = cargo.lines().find(|l| l.starts_with("nails = ")).ok_or("Cargo.toml has no `nails = ` dependency")?;
+        let dev = nails.trim_end_matches('}').trim_end().to_string() + ", features = [\"system-tests\"] }";
+        let block = format!(
+            "# System tests drive headless Chrome; the feature stays out of the app binary.\n[dev-dependencies]\n{dev}\n\n# `nails test:system` runs test/system, one test at a time.\n[[test]]\nname = \"system\"\npath = \"test/system/main.rs\"\n\n"
+        );
+        let updated = match cargo.find("# Keeps this app out") {
+            Some(i) => format!("{}{block}{}", &cargo[..i], &cargo[i..]),
+            None => format!("{cargo}\n{block}"),
+        };
+        std::fs::write(&cargo_path, updated).map_err(|e| e.to_string())?;
+        println!("      \x1b[1;33mupdate\x1b[0m  Cargo.toml");
+    }
+    use crate::templates::app as a;
+    if !root.join("test/system/main.rs").exists() {
+        create_file(root, "test/system/main.rs", a::SYSTEM_TEST_MAIN)?;
+        create_file(root, "test/system/application_system_test_case.rs", &a::APPLICATION_SYSTEM_TEST_CASE.replace("__APP__", &app))?;
+    }
+    let n = Names::new(name);
+    let file = format!("{}_test", cruet::to_snake_case(name));
+    create_file(root, &format!("test/system/{file}.rs"), &n.fill(t::SYSTEM_TEST))?;
+    append_line(root, "test/system/main.rs", &format!("mod {file};"))
 }
