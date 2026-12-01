@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Rails 8.1 conventions in Rust: Active Record-style models, controllers, views, migrations, jobs, mailers and tests"
+description = "Rails conventions in Rust: Active Record-style models, controllers, views, migrations, jobs, mailers and tests"
 keywords = ["web", "framework", "rails", "mvc", "orm"]
 categories = ["web-programming::http-server", "database"]
 

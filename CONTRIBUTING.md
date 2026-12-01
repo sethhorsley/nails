@@ -1,8 +1,8 @@
 # Contributing to Nails
 
-Thanks for helping. Nails aims to feel like Rails 8.1 to someone who knows
-Rails, so the best changes start from "here's what Rails does" and get as close
-as Rust allows.
+Thanks for helping. Nails aims to feel familiar to Rails developers, so the
+best changes start from "here's what Rails does" and get as close as Rust
+allows.
 
 ## Before you start
 

@@ -79,7 +79,7 @@ fn register_script(root: &Path, name: &str, path: &str) -> Result<(), String> {
     std::fs::write(&cargo_path, updated).map_err(|e| e.to_string())
 }
 
-/// `nails generate script NAME` (Rails 8.1's `script/` folder).
+/// `nails generate script NAME` (Rails' `script/` folder).
 pub fn generate_script(root: &Path, name: &str) -> Result<(), String> {
     let app = package_name(root)?;
     let name = cruet::to_snake_case(name);

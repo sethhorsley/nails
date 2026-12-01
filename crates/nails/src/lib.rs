@@ -1,4 +1,4 @@
-//! Nails: the Rails 8.1 conventions, in Rust.
+//! Nails: the Rails conventions, in Rust.
 //!
 //! | Rails                        | Nails                                   |
 //! |------------------------------|-----------------------------------------|

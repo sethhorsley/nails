@@ -1,6 +1,6 @@
 # Nails
 
-Nails brings Rails 8.1 conventions to Rust. You get the same app layout, the same
+Nails brings Rails conventions to Rust. You get the same app layout, the same
 generators, the same REST routes and the same scaffold output. Under the hood
 it uses axum and tokio for HTTP, SQLite or Postgres for the database and minijinja for
 templates. Your own code stays synchronous, like Rails: models and controllers

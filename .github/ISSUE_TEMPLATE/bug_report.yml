@@ -24,7 +24,7 @@ body:
     id: rails
     attributes:
       label: What Rails does
-      description: If this is about matching Rails, what Rails 8.1 does in the same case (a link to the Rails docs or source helps).
+      description: If this is about matching Rails, what Rails does in the same case (a link to the Rails docs or source helps).
   - type: input
     id: version
     attributes:
