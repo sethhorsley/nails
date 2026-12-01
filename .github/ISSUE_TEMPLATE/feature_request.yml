@@ -1,0 +1,23 @@
+name: Feature request
+description: A Rails feature Nails is missing, or an idea for one.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: rails
+    attributes:
+      label: The Rails feature
+      description: What it is in Rails, with a link to the guide or API docs.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why you need it
+      description: What you're building and where you got stuck without it.
+    validations:
+      required: true
+  - type: textarea
+    id: shape
+    attributes:
+      label: How it might look in Nails
+      description: Optional. A sketch of the Rust API, if you have one in mind.

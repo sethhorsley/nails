@@ -36,6 +36,62 @@ nails server        # http://localhost:3000/posts
 file changes. Compile errors show up in the browser. Run `nails` with no
 arguments to list every command.
 
+## What `nails new` makes
+
+The same layout as a Rails app, with Rust files where Rails has Ruby. Here it
+is after `nails g scaffold Post title:string`:
+
+```text
+blog/
+├── Cargo.toml
+├── app/
+│   ├── controllers/
+│   │   ├── mod.rs
+│   │   └── posts_controller.rs
+│   ├── jobs/mod.rs
+│   ├── mailers/mod.rs
+│   ├── models/
+│   │   ├── mod.rs
+│   │   └── post.rs
+│   └── views/
+│       ├── layouts/
+│       │   ├── application.html.jinja
+│       │   ├── mailer.html.jinja
+│       │   └── mailer.text.jinja
+│       └── posts/
+│           ├── _form.html.jinja
+│           ├── _post.html.jinja
+│           ├── _post.json.jinja
+│           ├── edit.html.jinja
+│           ├── index.html.jinja
+│           ├── index.json.jinja
+│           ├── new.html.jinja
+│           ├── show.html.jinja
+│           └── show.json.jinja
+├── config/
+│   ├── credentials.yml.enc
+│   ├── master.key           # git-ignored
+│   └── routes.rs
+├── db/
+│   ├── migrate/
+│   │   ├── 20261201195110_create_posts.rs
+│   │   └── mod.rs           # rewritten by the generators
+│   ├── schema.sql           # written by db:migrate
+│   └── seeds.rs
+├── public/                  # 404.html, 500.html, robots.txt, assets/
+├── src/
+│   ├── lib.rs               # the Application: routes, migrations, jobs
+│   └── main.rs              # the binary behind `nails server`, `db:*`, ...
+├── test/
+│   ├── controllers/posts_controller_test.rs
+│   ├── fixtures/posts.yml
+│   ├── models/post_test.rs
+│   ├── main.rs
+│   └── test_helper.rs
+├── log/  storage/  tmp/
+└── README.md
+```
+
 ## A short tour
 
 The code below is what the generators write, plus a few lines added by hand.
@@ -308,10 +364,32 @@ Generators: `scaffold`, `model`, `migration`, `controller`, `job`, `mailer`,
 
 ## Workspace layout
 
-- `crates/nails`: the framework (Active Record, controllers, views, routing,
-  migrations, sessions/CSRF/flash, jobs, mail, test helpers)
-- `crates/nails-macros`: `#[derive(Model)]`
-- `crates/nails-cli`: the `nails` command, generators and app templates
+```text
+nails/
+├── crates/
+│   ├── nails/                  # the framework
+│   │   ├── src/
+│   │   │   ├── app.rs          # Application, boot, the HTTP server, db:* commands
+│   │   │   ├── record.rs       # Active Record: Model, Relation, validations, transactions
+│   │   │   ├── assoc.rs        # associations and includes
+│   │   │   ├── db.rs           # Value, Row, Connection (SQLite and Postgres)
+│   │   │   ├── db/             # config/database.yml, the Postgres backend
+│   │   │   ├── migration.rs    # migration DSL, schema_migrations, schema dump
+│   │   │   ├── controller.rs   # Controller, Ctx, respond_to, filters
+│   │   │   ├── routing.rs      # resources and path helpers
+│   │   │   ├── view.rs         # minijinja views and helpers
+│   │   │   ├── session.rs  cookies.rs  credentials.rs  params.rs
+│   │   │   ├── jobs.rs  mailer.rs
+│   │   │   ├── testing.rs      # IntegrationTest, fixtures, assertions
+│   │   │   └── system_testing* # SystemTest and a small Chrome DevTools client
+│   │   └── tests/              # records, queries, jobs, postgres
+│   ├── nails-macros/           # #[derive(Model)]
+│   └── nails-cli/              # the `nails` command
+│       └── src/                # new, generate, dev server, runner, credentials, templates
+├── .github/                    # CI, issue and PR templates
+├── CONTRIBUTING.md
+└── README.md
+```
 
 ## Not built yet
 
@@ -336,3 +414,12 @@ NAILS_TEST_DATABASE_URL=postgres://postgres@localhost/nails_test \
 
 System tests look for Chrome on the usual paths. Set `CHROME_PATH` to point at
 a different binary.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in Nails by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.

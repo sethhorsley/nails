@@ -1,7 +1,12 @@
 [package]
 name = "nails-cli"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The nails command: new apps, generators, server, console and tests"
+keywords = ["rails", "generator", "scaffold", "cli"]
+categories = ["command-line-utilities", "web-programming"]
 
 [dependencies]
 chrono = "0.4.45"

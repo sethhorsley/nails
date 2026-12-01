@@ -1,0 +1,44 @@
+name: Bug report
+description: Something in Nails doesn't work, or works differently from Rails.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Ideally starting from `nails new`. Include the generator commands and any code you changed.
+      placeholder: |
+        nails new blog && cd blog
+        nails g scaffold Post title:string
+        ...
+    validations:
+      required: true
+  - type: textarea
+    id: rails
+    attributes:
+      label: What Rails does
+      description: If this is about matching Rails, what Rails 8.1 does in the same case (a link to the Rails docs or source helps).
+  - type: input
+    id: version
+    attributes:
+      label: Nails commit
+      description: Output of `git rev-parse --short HEAD` in your Nails checkout.
+    validations:
+      required: true
+  - type: dropdown
+    id: database
+    attributes:
+      label: Database
+      options: [SQLite, Postgres, Both, Not database-related]
+  - type: input
+    id: platform
+    attributes:
+      label: OS and Rust version
+      placeholder: macOS 15, rustc 1.92
