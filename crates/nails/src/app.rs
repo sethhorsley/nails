@@ -146,11 +146,14 @@ impl Application {
     }
 
     /// Connects the database, installs jobs and sets `Rails.application`.
-    fn prepare(&mut self, serving: bool, port: &str) -> (Arc<AppState>, PathBuf) {
+    fn prepare(&mut self, serving: bool, port: &str) -> (Arc<AppState>, crate::db::Config) {
         let root = std::env::current_dir().expect("current directory");
         let env = std::env::var("NAILS_ENV").unwrap_or_else(|_| "development".into());
-        let db = std::env::var("DATABASE_PATH").map(PathBuf::from).unwrap_or_else(|_| root.join(format!("storage/{env}.sqlite3")));
-        crate::record::establish_connection(&db);
+        let db = crate::db::Config::load(&root, &env).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        });
+        crate::record::establish(db.clone());
 
         let mut jobs = Jobs::default();
         if let Some(register) = self.jobs {
@@ -210,23 +213,25 @@ impl Application {
             "db:migrate:status" => migration::status(&self.migrations),
             "db:schema:dump" => migration::dump_schema(&root.join("db/schema.sql")),
             "db:seed" => self.seeds.map(|s| s()).unwrap_or(Ok(())),
-            "db:prepare" | "db:setup" => migration::migrate(&self.migrations)
+            "db:create" => crate::db::create_database(&db).map(|created| {
+                let verb = if created { "Created" } else { "Database already exists:" };
+                println!("{verb} database '{}'", db.name());
+            }),
+            "db:prepare" | "db:setup" => crate::db::create_database(&db)
+                .and_then(|_| migration::migrate(&self.migrations))
                 .and_then(|_| migration::dump_schema(&root.join("db/schema.sql")))
                 .and_then(|_| self.seeds.map(|s| s()).unwrap_or(Ok(()))),
-            "db:drop" => {
-                for suffix in ["", "-wal", "-shm"] {
-                    let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
-                }
-                println!("Dropped database '{}'", db.display());
-                Ok(())
-            }
+            "db:drop" => crate::db::drop_database(&db).map(|dropped| {
+                let verb = if dropped { "Dropped" } else { "Database does not exist:" };
+                println!("{verb} database '{}'", db.name());
+            }),
             "routes" => {
                 print!("{}", state.routes.table());
                 Ok(())
             }
             other => {
                 eprintln!(
-                    "Unrecognized command \"{other}\"\n\nCommands: server, jobs, jobs:status, jobs:work_off, db:migrate, db:rollback, db:migrate:status, db:schema:dump, db:seed, db:prepare, db:drop, routes"
+                    "Unrecognized command \"{other}\"\n\nCommands: server, jobs, jobs:status, jobs:work_off, db:migrate, db:rollback, db:migrate:status, db:schema:dump, db:seed, db:create, db:prepare, db:drop, routes"
                 );
                 std::process::exit(1);
             }

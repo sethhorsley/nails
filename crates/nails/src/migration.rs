@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use crate::error::{Error, Result};
-use crate::db::ToValue;
+use crate::db::{Dialect, ToValue};
 use crate::record::with_connection;
 
 /// One entry in `db/migrate/mod.rs`.
@@ -47,16 +47,42 @@ impl Column {
         self
     }
 
-    fn to_sql(&self) -> String {
-        let mut sql = format!("\"{}\" {}", self.name, self.sql_type);
+    /// The column's type in `dialect`. The DSL speaks SQLite's names;
+    /// Postgres gets Rails' choices (bigint keys, timestamp, bytea, ...).
+    fn sql_type(&self, dialect: Dialect) -> &'static str {
+        match dialect {
+            Dialect::Sqlite => self.sql_type,
+            Dialect::Postgres if self.references.is_some() => "bigint",
+            Dialect::Postgres => match self.sql_type {
+                "varchar" => "character varying",
+                "datetime(6)" => "timestamp(6)",
+                "decimal" => "numeric",
+                "blob" => "bytea",
+                other => other,
+            },
+        }
+    }
+
+    fn to_sql(&self, dialect: Dialect) -> String {
+        let mut sql = format!("\"{}\" {}", self.name, self.sql_type(dialect));
         if !self.null {
             sql.push_str(" NOT NULL");
         }
         if let Some(d) = &self.default {
+            // `.default("0")` on a boolean means false; Postgres wants the keyword.
+            let d = match (dialect, self.sql_type, d.as_str()) {
+                (Dialect::Postgres, "boolean", "0" | "'0'" | "'f'") => "false",
+                (Dialect::Postgres, "boolean", "1" | "'1'" | "'t'") => "true",
+                _ => d,
+            };
             sql.push_str(&format!(" DEFAULT {d}"));
         }
         if let Some(table) = &self.references {
             sql.push_str(&format!(" REFERENCES \"{table}\" (\"id\")"));
+            // Lets fixtures load in any order (see Connection::without_foreign_keys).
+            if dialect == Dialect::Postgres {
+                sql.push_str(" DEFERRABLE INITIALLY IMMEDIATE");
+            }
         }
         sql
     }
@@ -115,7 +141,7 @@ impl Table {
     pub fn references_polymorphic(&mut self, name: &str) {
         let (type_column, id_column) = (format!("{name}_type"), format!("{name}_id"));
         self.columns.push(Column { null: false, ..Column::new(&type_column, "varchar") });
-        self.columns.push(Column { null: false, ..Column::new(&id_column, "integer") });
+        self.columns.push(Column { null: false, ..Column::new(&id_column, "bigint") });
         self.indexes.push((vec![type_column, id_column], false));
     }
 
@@ -238,19 +264,23 @@ impl Op {
         }
     }
 
-    fn up_sql(&self) -> Vec<String> {
+    fn up_sql(&self, dialect: Dialect) -> Vec<String> {
         match self {
             Op::CreateTable { name, columns, indexes } => {
-                let mut cols = vec!["\"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL".to_string()];
-                cols.extend(columns.iter().map(Column::to_sql));
+                let id = match dialect {
+                    Dialect::Sqlite => "\"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL",
+                    Dialect::Postgres => "\"id\" bigserial PRIMARY KEY",
+                };
+                let mut cols = vec![id.to_string()];
+                cols.extend(columns.iter().map(|c| c.to_sql(dialect)));
                 let mut sql = vec![format!("CREATE TABLE \"{name}\" ({})", cols.join(", "))];
                 for (columns, unique) in indexes {
-                    sql.extend(Op::AddIndex { table: name.clone(), columns: columns.clone(), unique: *unique }.up_sql());
+                    sql.extend(Op::AddIndex { table: name.clone(), columns: columns.clone(), unique: *unique }.up_sql(dialect));
                 }
                 sql
             }
             Op::DropTable { name } => vec![format!("DROP TABLE \"{name}\"")],
-            Op::AddColumn { table, column } => vec![format!("ALTER TABLE \"{table}\" ADD \"{}\" {}", column.name, column.to_sql().split_once(' ').unwrap().1)],
+            Op::AddColumn { table, column } => vec![format!("ALTER TABLE \"{table}\" ADD \"{}\" {}", column.name, column.to_sql(dialect).split_once(' ').unwrap().1)],
             Op::RemoveColumn { table, column, .. } => vec![format!("ALTER TABLE \"{table}\" DROP COLUMN \"{column}\"")],
             Op::RenameColumn { table, from, to } => vec![format!("ALTER TABLE \"{table}\" RENAME COLUMN \"{from}\" TO \"{to}\"")],
             Op::AddIndex { table, columns, unique } => {
@@ -315,7 +345,8 @@ fn run(migration: &Migration, direction_up: bool) -> Result<()> {
         for op in &ops {
             crate::log(format!("-- {}", op.describe()));
             let t = Instant::now();
-            for sql in op.up_sql() {
+            let dialect = with_connection(|c| Ok(c.dialect()))?;
+            for sql in op.up_sql(dialect) {
                 with_connection(|c| c.execute_batch(&sql))?;
             }
             crate::log(format!("   -> {:.4}s", t.elapsed().as_secs_f64()));
@@ -358,7 +389,7 @@ pub fn rollback(migrations: &[Migration], steps: usize) -> Result<()> {
 /// `bin/rails db:migrate:status`
 pub fn status(migrations: &[Migration]) -> Result<()> {
     let applied = applied_versions()?;
-    println!("\ndatabase: {}\n", crate::record::database_path().map(|p| p.display().to_string()).unwrap_or_default());
+    println!("\ndatabase: {}\n", crate::record::database_config().map(|c| c.describe()).unwrap_or_default());
     println!(" Status   Migration ID    Migration Name");
     println!("--------------------------------------------------");
     let mut sorted: Vec<&Migration> = migrations.iter().collect();
@@ -374,7 +405,7 @@ pub fn status(migrations: &[Migration]) -> Result<()> {
 /// Writes `db/schema.sql`, the Nails equivalent of `db/schema.rb`.
 pub fn dump_schema(path: &std::path::Path) -> Result<()> {
     let (tables, version) = with_connection(|c| {
-        let rows = c.schema_statements()?;
+        let rows = c.schema_statements(crate::record::database_config().ok_or_else(|| Error::Other("No database connection established".into()))?)?;
         let version: Option<String> = c.query_row("SELECT MAX(version) FROM schema_migrations", &[]).unwrap_or(None);
         Ok((rows, version))
     })?;

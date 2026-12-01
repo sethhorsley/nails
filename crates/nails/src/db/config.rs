@@ -1,0 +1,165 @@
+//! `config/database.yml`: which database each environment uses.
+
+use std::path::{Path, PathBuf};
+
+use crate::error::{Error, Result};
+
+/// Where to connect.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Config {
+    /// A SQLite file, or `:memory:`.
+    Sqlite(PathBuf),
+    /// A Postgres connection string: a `postgres://` URL or `key=value` pairs.
+    Postgres(String),
+}
+
+impl Config {
+    /// The config for `env`, like Rails: `DATABASE_URL` wins, then
+    /// `DATABASE_PATH` (a SQLite file), then `config/database.yml`, then
+    /// `storage/<env>.sqlite3`.
+    pub fn load(root: &Path, env: &str) -> Result<Config> {
+        if let Ok(url) = std::env::var("DATABASE_URL")
+            && !url.is_empty()
+        {
+            return Self::from_url(root, &url);
+        }
+        if let Ok(path) = std::env::var("DATABASE_PATH") {
+            return Ok(Config::Sqlite(PathBuf::from(path)));
+        }
+        let file = root.join("config/database.yml");
+        if file.exists() {
+            let source = std::fs::read_to_string(&file)?;
+            return Self::from_yaml(root, &source, env).map_err(|e| Error::Other(format!("config/database.yml: {e}")));
+        }
+        Ok(Config::Sqlite(root.join(format!("storage/{env}.sqlite3"))))
+    }
+
+    /// `postgres://...`, `postgresql://...`, or `sqlite3:path`.
+    pub fn from_url(root: &Path, url: &str) -> Result<Config> {
+        if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+            Ok(Config::Postgres(url.to_string()))
+        } else if let Some(path) = url.strip_prefix("sqlite3:").or_else(|| url.strip_prefix("sqlite:")) {
+            Ok(Config::Sqlite(root.join(path.trim_start_matches("//"))))
+        } else {
+            Err(Error::Other(format!("DATABASE_URL must start with postgres://, postgresql:// or sqlite3: (got {url:?})")))
+        }
+    }
+
+    pub fn from_yaml(root: &Path, source: &str, env: &str) -> std::result::Result<Config, String> {
+        let mut doc: serde_yaml::Value = serde_yaml::from_str(source).map_err(|e| e.to_string())?;
+        // `<<: *default`
+        doc.apply_merge().map_err(|e| e.to_string())?;
+        let section = doc.get(env).ok_or_else(|| format!("no `{env}` section"))?;
+        let field = |key: &str| -> Option<String> {
+            section.get(key).and_then(|v| match v {
+                serde_yaml::Value::String(s) => Some(s.clone()),
+                serde_yaml::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+        };
+        if let Some(url) = field("url") {
+            return Self::from_url(root, &url).map_err(|e| e.to_string());
+        }
+        let adapter = field("adapter").ok_or_else(|| format!("`{env}` has no adapter"))?;
+        let database = field("database").ok_or_else(|| format!("`{env}` has no database"))?;
+        match adapter.as_str() {
+            "sqlite3" | "sqlite" => Ok(Config::Sqlite(if database == ":memory:" { database.into() } else { root.join(database) })),
+            "postgresql" | "postgres" => {
+                let mut parts = vec![format!("dbname={}", quote(&database))];
+                for (key, name) in [("host", "host"), ("port", "port"), ("username", "user"), ("password", "password")] {
+                    if let Some(v) = field(key) {
+                        parts.push(format!("{name}={}", quote(&v)));
+                    }
+                }
+                Ok(Config::Postgres(parts.join(" ")))
+            }
+            other => Err(format!("unknown adapter {other:?} (expected sqlite3 or postgresql)")),
+        }
+    }
+
+    /// The database's name, for `db:create` / `db:drop` messages.
+    pub fn name(&self) -> String {
+        match self {
+            Config::Sqlite(path) => path.display().to_string(),
+            Config::Postgres(conninfo) => {
+                if let Some((_, rest)) = conninfo.split_once("://") {
+                    let path = rest.split_once('/').map(|(_, p)| p).unwrap_or_default();
+                    return path.split('?').next().unwrap_or_default().to_string();
+                }
+                conninfo
+                    .split(' ')
+                    .find_map(|p| p.strip_prefix("dbname="))
+                    .map(|v| v.trim_matches('\'').to_string())
+                    .unwrap_or_default()
+            }
+        }
+    }
+
+    /// What to show in logs and `db:migrate:status`, without the password.
+    pub fn describe(&self) -> String {
+        match self {
+            Config::Sqlite(path) => path.display().to_string(),
+            Config::Postgres(conninfo) => redact(conninfo),
+        }
+    }
+}
+
+/// Quotes a libpq `key=value` value.
+fn quote(v: &str) -> String {
+    format!("'{}'", v.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+fn redact(conninfo: &str) -> String {
+    if let Some(rest) = conninfo.split_once("://").map(|(_, r)| r)
+        && let Some((credentials, host)) = rest.split_once('@')
+    {
+        let scheme = &conninfo[..conninfo.len() - rest.len()];
+        let user = credentials.split(':').next().unwrap_or_default();
+        return format!("{scheme}{user}@{host}");
+    }
+    conninfo.split(' ').filter(|p| !p.starts_with("password=")).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const YAML: &str = "
+default: &default
+  adapter: postgresql
+  host: localhost
+  username: wes
+
+development:
+  <<: *default
+  database: blog_development
+
+test:
+  adapter: sqlite3
+  database: storage/test.sqlite3
+
+production:
+  url: postgres://app:secret@db.internal/blog
+";
+
+    #[test]
+    fn reads_each_environment() {
+        let root = Path::new("/app");
+        assert_eq!(
+            Config::from_yaml(root, YAML, "development").unwrap(),
+            Config::Postgres("dbname='blog_development' host='localhost' user='wes'".into())
+        );
+        assert_eq!(Config::from_yaml(root, YAML, "test").unwrap(), Config::Sqlite("/app/storage/test.sqlite3".into()));
+        let production = Config::from_yaml(root, YAML, "production").unwrap();
+        assert_eq!(production, Config::Postgres("postgres://app:secret@db.internal/blog".into()));
+        assert_eq!(production.describe(), "postgres://app@db.internal/blog");
+        assert_eq!(production.name(), "blog");
+        assert_eq!(Config::from_yaml(root, YAML, "development").unwrap().name(), "blog_development");
+        assert!(Config::from_yaml(root, YAML, "staging").is_err());
+    }
+
+    #[test]
+    fn redacts_key_value_passwords() {
+        assert_eq!(Config::Postgres("dbname='x' password='p'".into()).describe(), "dbname='x'");
+    }
+}

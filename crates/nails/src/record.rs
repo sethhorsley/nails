@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -15,7 +15,7 @@ use serde::{Serialize, Serializer};
 
 use crate::DateTime;
 use crate::assoc::{Loaded, Preload};
-use crate::db::{Connection, Row, ToValue, Value};
+use crate::db::{Config, Connection, Row, ToValue, Value};
 use crate::error::{Error, Result};
 use crate::params::Params;
 
@@ -23,23 +23,25 @@ use crate::params::Params;
 // Connection handling
 // ---------------------------------------------------------------------------
 
-static DATABASE: OnceLock<PathBuf> = OnceLock::new();
+static DATABASE: OnceLock<Config> = OnceLock::new();
 
 thread_local! {
     static CONNECTION: RefCell<Option<Rc<Connection>>> = const { RefCell::new(None) };
 }
 
 /// `ActiveRecord::Base.establish_connection`. Called once at boot.
-pub fn establish_connection(path: impl AsRef<Path>) {
-    let path = path.as_ref().to_path_buf();
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = DATABASE.set(path);
+pub fn establish(config: Config) {
+    let _ = DATABASE.set(config);
 }
 
-pub fn database_path() -> Option<&'static Path> {
-    DATABASE.get().map(PathBuf::as_path)
+/// Connects to a SQLite file (or `:memory:`).
+pub fn establish_connection(path: impl AsRef<Path>) {
+    establish(Config::Sqlite(path.as_ref().to_path_buf()));
+}
+
+/// The database this process connects to.
+pub fn database_config() -> Option<&'static Config> {
+    DATABASE.get()
 }
 
 /// Whether the record a polymorphic `belongs_to` points at exists. The table
@@ -67,8 +69,8 @@ pub fn with_connection<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Result<T>
         if let Some(conn) = slot.as_ref() {
             return Ok((conn.clone(), false));
         }
-        let path = DATABASE.get().ok_or_else(|| Error::Other("No database connection established".into()))?;
-        let conn = Rc::new(Connection::open_sqlite(path)?);
+        let config = DATABASE.get().ok_or_else(|| Error::Other("No database connection established".into()))?;
+        let conn = Rc::new(Connection::open(config)?);
         *slot = Some(conn.clone());
         Ok((conn, true))
     })?;
@@ -89,34 +91,28 @@ pub fn on_connect(hook: impl Fn() -> Result<()> + Send + Sync + 'static) {
     let _ = ON_CONNECT.set(Box::new(hook));
 }
 
-thread_local! {
-    static TRANSACTION_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 /// `ActiveRecord::Base.transaction { ... }`. Nests via savepoints, so a
 /// failure inside an inner block only rolls back that block.
 pub fn transaction<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
-    let depth = TRANSACTION_DEPTH.with(|d| d.replace(d.get() + 1));
-    let name = format!("nails_{depth}");
     let started = Instant::now();
-    let outcome = with_connection(|c| c.execute_batch(&format!("SAVEPOINT {name}"))).and_then(|_| {
-        if depth == 0 {
-            log_sql("TRANSACTION", "BEGIN", &[], started);
-        }
-        let result = f();
-        let sql = match &result {
-            Ok(_) => format!("RELEASE SAVEPOINT {name}"),
-            Err(_) => format!("ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"),
-        };
-        let started = Instant::now();
-        with_connection(|c| c.execute_batch(&sql))?;
-        if depth == 0 {
-            log_sql("TRANSACTION", if result.is_ok() { "COMMIT" } else { "ROLLBACK" }, &[], started);
-        }
-        result
-    });
-    TRANSACTION_DEPTH.with(|d| d.set(depth));
-    outcome
+    let outermost = with_connection(|c| {
+        let outermost = c.transaction_depth() == 0;
+        c.begin()?;
+        Ok(outermost)
+    })?;
+    if outermost {
+        log_sql("TRANSACTION", "BEGIN", &[], started);
+    }
+    let result = f();
+    let started = Instant::now();
+    match &result {
+        Ok(_) => with_connection(|c| c.commit())?,
+        Err(_) => with_connection(|c| c.rollback())?,
+    }
+    if outermost {
+        log_sql("TRANSACTION", if result.is_ok() { "COMMIT" } else { "ROLLBACK" }, &[], started);
+    }
+    result
 }
 
 /// Converts a field or parameter into a SQL [`Value`].

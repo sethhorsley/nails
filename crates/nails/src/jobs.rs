@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 
 use crate::DateTime;
 use crate::error::{Error, Result};
-use crate::db::ToValue;
+use crate::db::{Dialect, ToValue};
 use crate::record::with_connection;
 
 /// A background job. Its fields are the job's arguments and are stored as
@@ -145,22 +145,26 @@ pub(crate) fn ensure_table() -> Result<()> {
         return Ok(());
     }
     with_connection(|c| {
-        c.execute_batch(
+        let (id, timestamp) = match c.dialect() {
+            Dialect::Sqlite => ("id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL", "datetime(6)"),
+            Dialect::Postgres => ("id bigserial PRIMARY KEY", "timestamp(6)"),
+        };
+        c.execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS nails_jobs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                {id},
                 queue varchar NOT NULL,
                 class_name varchar NOT NULL,
                 arguments text NOT NULL,
                 attempts integer NOT NULL DEFAULT 0,
-                scheduled_at datetime(6) NOT NULL,
-                claimed_at datetime(6),
-                finished_at datetime(6),
-                failed_at datetime(6),
+                scheduled_at {timestamp} NOT NULL,
+                claimed_at {timestamp},
+                finished_at {timestamp},
+                failed_at {timestamp},
                 last_error text,
-                created_at datetime(6) NOT NULL
+                created_at {timestamp} NOT NULL
             );
             CREATE INDEX IF NOT EXISTS index_nails_jobs_for_polling ON nails_jobs (finished_at, failed_at, claimed_at, scheduled_at);",
-        )?;
+        ))?;
         Ok(())
     })?;
     TABLE_READY.set(true);
@@ -197,12 +201,17 @@ fn claim_next() -> Result<Option<Claimed>> {
     ensure_table()?;
     let now = crate::now();
     with_connection(|c| {
+        // On Postgres, SKIP LOCKED lets workers claim different rows at
+        // once instead of queueing behind each other's locks.
+        let lock = if c.dialect() == Dialect::Postgres { " FOR UPDATE SKIP LOCKED" } else { "" };
         let rows = c.query(
-            "UPDATE nails_jobs SET claimed_at = ?, attempts = attempts + 1
-             WHERE id = (SELECT id FROM nails_jobs
-                         WHERE finished_at IS NULL AND failed_at IS NULL AND claimed_at IS NULL AND scheduled_at <= ?
-                         ORDER BY scheduled_at, id LIMIT 1)
-             RETURNING id, class_name, arguments, attempts, queue, created_at",
+            &format!(
+                "UPDATE nails_jobs SET claimed_at = ?, attempts = attempts + 1
+                 WHERE id = (SELECT id FROM nails_jobs
+                             WHERE finished_at IS NULL AND failed_at IS NULL AND claimed_at IS NULL AND scheduled_at <= ?
+                             ORDER BY scheduled_at, id LIMIT 1{lock})
+                 RETURNING id, class_name, arguments, attempts, queue, created_at"
+            ),
             &[now.to_value(), now.to_value()],
         )?;
         Ok(match rows.first() {

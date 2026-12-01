@@ -11,6 +11,12 @@ use chrono::{NaiveDate, NaiveDateTime};
 
 use crate::error::{Error, Result};
 
+mod config;
+#[cfg(feature = "postgres")]
+mod postgres;
+
+pub use config::Config;
+
 /// One SQL value. Timestamps and booleans keep their type here, so a backend
 /// with strict types can bind them as such.
 #[derive(Clone, Debug, PartialEq)]
@@ -262,14 +268,60 @@ impl Row {
     }
 }
 
+/// `db:create`: makes the database if it's missing. Returns whether it did.
+/// A SQLite file is created on first connect, so this only makes its folder.
+pub fn create_database(config: &Config) -> Result<bool> {
+    match config {
+        Config::Sqlite(path) => {
+            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir)?;
+            }
+            Ok(!path.exists())
+        }
+        #[cfg(feature = "postgres")]
+        Config::Postgres(conninfo) => postgres::create_database(conninfo),
+        #[cfg(not(feature = "postgres"))]
+        Config::Postgres(_) => Connection::open(config).map(|_| false),
+    }
+}
+
+/// `db:drop`. Returns whether there was a database to drop.
+pub fn drop_database(config: &Config) -> Result<bool> {
+    match config {
+        Config::Sqlite(path) => {
+            let existed = path.exists();
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+            }
+            Ok(existed)
+        }
+        #[cfg(feature = "postgres")]
+        Config::Postgres(conninfo) => postgres::drop_database(conninfo),
+        #[cfg(not(feature = "postgres"))]
+        Config::Postgres(_) => Connection::open(config).map(|_| false),
+    }
+}
+
+/// Which SQL flavor a connection speaks, for the few statements that differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dialect {
+    Sqlite,
+    Postgres,
+}
+
 /// One database connection. Each thread opens its own on first use (see
 /// `record::with_connection`).
 pub struct Connection {
     backend: Backend,
+    /// Open transactions: the outermost is `BEGIN` on Postgres, the rest
+    /// (and all of them on SQLite) are savepoints.
+    depth: std::cell::Cell<usize>,
 }
 
 enum Backend {
     Sqlite(rusqlite::Connection),
+    #[cfg(feature = "postgres")]
+    Postgres(Box<postgres::Postgres>),
 }
 
 fn sqlite_error(e: rusqlite::Error) -> Error {
@@ -302,6 +354,19 @@ fn from_sqlite(value: rusqlite::types::ValueRef<'_>) -> Value {
 }
 
 impl Connection {
+    /// Connects to the database `config` describes.
+    pub fn open(config: &Config) -> Result<Self> {
+        match config {
+            Config::Sqlite(path) => Self::open_sqlite(path),
+            #[cfg(feature = "postgres")]
+            Config::Postgres(conninfo) => Ok(Self { backend: Backend::Postgres(Box::new(postgres::Postgres::connect(conninfo)?)), depth: Default::default() }),
+            #[cfg(not(feature = "postgres"))]
+            Config::Postgres(_) => Err(Error::Other(
+                "config/database.yml uses PostgreSQL, but nails was built without it; add `features = [\"postgres\"]` to nails in Cargo.toml".into(),
+            )),
+        }
+    }
+
     /// Opens a SQLite database file, or `:memory:`.
     pub(crate) fn open_sqlite(path: &std::path::Path) -> Result<Self> {
         let conn = if path.as_os_str() == ":memory:" {
@@ -309,11 +374,22 @@ impl Connection {
             conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(sqlite_error)?;
             conn
         } else {
+            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                let _ = std::fs::create_dir_all(dir);
+            }
             let conn = rusqlite::Connection::open(path).map_err(sqlite_error)?;
             conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;").map_err(sqlite_error)?;
             conn
         };
-        Ok(Self { backend: Backend::Sqlite(conn) })
+        Ok(Self { backend: Backend::Sqlite(conn), depth: Default::default() })
+    }
+
+    pub fn dialect(&self) -> Dialect {
+        match &self.backend {
+            Backend::Sqlite(_) => Dialect::Sqlite,
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(_) => Dialect::Postgres,
+        }
     }
 
     /// Runs one statement and returns the number of rows it changed.
@@ -323,6 +399,8 @@ impl Connection {
                 let mut stmt = c.prepare_cached(sql).map_err(sqlite_error)?;
                 stmt.execute(rusqlite::params_from_iter(params.iter().map(to_sqlite))).map_err(sqlite_error)
             }
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(c) => c.execute(sql, params),
         }
     }
 
@@ -330,6 +408,8 @@ impl Connection {
     pub fn execute_batch(&self, sql: &str) -> Result<()> {
         match &self.backend {
             Backend::Sqlite(c) => c.execute_batch(sql).map_err(sqlite_error),
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(c) => c.execute_batch(sql),
         }
     }
 
@@ -348,6 +428,8 @@ impl Connection {
                 }
                 Ok(out)
             }
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(c) => c.query(sql, params),
         }
     }
 
@@ -356,51 +438,121 @@ impl Connection {
         self.query(sql, params)?.first().ok_or_else(|| Error::Database(format!("query returned no rows: {sql}")))?.get_index(0)
     }
 
+    // -- Transactions ------------------------------------------------------
+
+    /// Opens a transaction, or a savepoint inside the current one.
+    pub fn begin(&self) -> Result<()> {
+        let depth = self.depth.get();
+        let sql = if depth == 0 && self.dialect() == Dialect::Postgres { "BEGIN".to_string() } else { format!("SAVEPOINT nails_{depth}") };
+        self.execute_batch(&sql)?;
+        self.depth.set(depth + 1);
+        Ok(())
+    }
+
+    /// Commits the innermost open transaction.
+    pub fn commit(&self) -> Result<()> {
+        let depth = self.depth.get().checked_sub(1).ok_or_else(|| Error::Other("commit without an open transaction".into()))?;
+        self.depth.set(depth);
+        let sql = if depth == 0 && self.dialect() == Dialect::Postgres { "COMMIT".to_string() } else { format!("RELEASE SAVEPOINT nails_{depth}") };
+        self.execute_batch(&sql)
+    }
+
+    /// Rolls back the innermost open transaction.
+    pub fn rollback(&self) -> Result<()> {
+        let depth = self.depth.get().checked_sub(1).ok_or_else(|| Error::Other("rollback without an open transaction".into()))?;
+        self.depth.set(depth);
+        let sql = if depth == 0 && self.dialect() == Dialect::Postgres {
+            "ROLLBACK".to_string()
+        } else {
+            format!("ROLLBACK TO SAVEPOINT nails_{depth}; RELEASE SAVEPOINT nails_{depth}")
+        };
+        self.execute_batch(&sql)
+    }
+
+    /// How many transactions are open on this connection.
+    pub fn transaction_depth(&self) -> usize {
+        self.depth.get()
+    }
+
+    // -- Schema ------------------------------------------------------------
+
     pub fn table_exists(&self, table: &str) -> Result<bool> {
-        match &self.backend {
-            Backend::Sqlite(_) => self.query_row("SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?", &[table.to_value()]),
+        match self.dialect() {
+            Dialect::Sqlite => self.query_row("SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?", &[table.to_value()]),
+            Dialect::Postgres => self.query_row(
+                "SELECT COUNT(*) > 0 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?",
+                &[table.to_value()],
+            ),
         }
     }
 
     /// Every app table, without the database's own.
     pub fn tables(&self) -> Result<Vec<String>> {
-        match &self.backend {
-            Backend::Sqlite(_) => self
-                .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name", &[])?
+        let sql = match self.dialect() {
+            Dialect::Sqlite => "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            Dialect::Postgres => "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' ORDER BY table_name",
+        };
+        self.query(sql, &[])?.iter().map(|r| r.get_index(0)).collect()
+    }
+
+    /// A table's column names, in order.
+    pub fn columns(&self, table: &str) -> Result<Vec<String>> {
+        match self.dialect() {
+            Dialect::Sqlite => self.query(&format!("PRAGMA table_info(\"{table}\")"), &[])?.iter().map(|r| r.get("name")).collect(),
+            Dialect::Postgres => self
+                .query(
+                    "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? ORDER BY ordinal_position",
+                    &[table.to_value()],
+                )?
                 .iter()
                 .map(|r| r.get_index(0))
                 .collect(),
         }
     }
 
-    /// A table's column names, in order.
-    pub fn columns(&self, table: &str) -> Result<Vec<String>> {
-        match &self.backend {
-            Backend::Sqlite(_) => self.query(&format!("PRAGMA table_info(\"{table}\")"), &[])?.iter().map(|r| r.get("name")).collect(),
-        }
-    }
-
-    /// Runs `f` with foreign key checks off, for loading fixtures in any
-    /// order. Checks resume afterwards even if `f` fails.
+    /// Runs `f` with foreign key checks put off until it finishes, for
+    /// loading fixtures in any order. On Postgres this relies on Nails
+    /// creating foreign keys as `DEFERRABLE`.
     pub fn without_foreign_keys<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        match &self.backend {
-            Backend::Sqlite(_) => {
+        match self.dialect() {
+            Dialect::Sqlite => {
                 self.execute_batch("PRAGMA foreign_keys = OFF")?;
                 let result = f();
                 self.execute_batch("PRAGMA foreign_keys = ON")?;
                 result
             }
+            Dialect::Postgres => {
+                self.begin()?;
+                let result = self.execute_batch("SET CONSTRAINTS ALL DEFERRED").and_then(|_| f()).and_then(|v| {
+                    // Checks every deferred row now, inside the savepoint.
+                    self.execute_batch("SET CONSTRAINTS ALL IMMEDIATE")?;
+                    Ok(v)
+                });
+                match result {
+                    Ok(v) => self.commit().map(|_| v),
+                    Err(e) => {
+                        let _ = self.rollback();
+                        Err(e)
+                    }
+                }
+            }
         }
     }
 
-    /// `CREATE TABLE` / `CREATE INDEX` statements for `db/schema.sql`.
-    pub(crate) fn schema_statements(&self) -> Result<Vec<String>> {
-        match &self.backend {
-            Backend::Sqlite(_) => self
+    /// `CREATE TABLE` / `CREATE INDEX` statements for `db/schema.sql`. On
+    /// Postgres this comes from `pg_dump --schema-only`, like Rails'
+    /// structure.sql.
+    pub(crate) fn schema_statements(&self, config: &Config) -> Result<Vec<String>> {
+        match (&self.backend, config) {
+            (Backend::Sqlite(_), _) => self
                 .query("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, name", &[])?
                 .iter()
                 .map(|r| r.get_index(0))
                 .collect(),
+            #[cfg(feature = "postgres")]
+            (Backend::Postgres(_), Config::Postgres(conninfo)) => postgres::dump_schema(conninfo),
+            #[cfg(feature = "postgres")]
+            (Backend::Postgres(_), _) => Err(Error::Other("schema dump: connection and config disagree".into())),
         }
     }
 }

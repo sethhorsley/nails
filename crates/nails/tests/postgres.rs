@@ -1,0 +1,200 @@
+//! The record layer against a real Postgres server. Runs only with the
+//! `postgres` feature and `NAILS_TEST_DATABASE_URL` set, for example:
+//!
+//!     NAILS_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:5432/nails_test \
+//!         cargo test -p nails --features postgres --test postgres
+//!
+//! The database is dropped and recreated. One test fn because the
+//! connection config is process-global.
+#![cfg(feature = "postgres")]
+
+use nails::db::{Config, Dialect, ToValue};
+use nails::migration::{self, Migration, Schema};
+use nails::prelude::*;
+use nails::record::with_connection;
+
+#[derive(Model, Debug, Clone, Default)]
+#[has_many(Comment, dependent = destroy)]
+#[has_many(Tagging)]
+#[has_many(Tag, through = Tagging)]
+pub struct Post {
+    pub id: i64,
+    pub title: String,
+    pub published: bool,
+    pub rating: f64,
+    pub views: i64,
+    pub publish_on: Option<Date>,
+    pub created_at: DateTime,
+    pub updated_at: DateTime,
+}
+
+impl Validations for Post {
+    fn validate(&self, errors: &mut Errors) {
+        errors.validates_presence_of("title", &self.title);
+        errors.validates_uniqueness_of(self, "title", &self.title);
+    }
+}
+
+#[derive(Model, Debug, Clone, Default)]
+pub struct Comment {
+    pub id: i64,
+    #[belongs_to(Post)]
+    pub post_id: i64,
+    pub body: String,
+    pub created_at: DateTime,
+    pub updated_at: DateTime,
+}
+
+impl Validations for Comment {}
+
+#[derive(Model, Debug, Clone, Default)]
+pub struct Tag {
+    pub id: i64,
+    pub name: String,
+}
+
+impl Validations for Tag {}
+
+#[derive(Model, Debug, Clone, Default)]
+pub struct Tagging {
+    pub id: i64,
+    #[belongs_to(Post)]
+    pub post_id: i64,
+    #[belongs_to(Tag)]
+    pub tag_id: i64,
+}
+
+impl Validations for Tagging {}
+
+fn create_posts(m: &mut Schema) {
+    m.create_table("posts", |t| {
+        t.string("title").not_null();
+        t.boolean("published").not_null().default("0");
+        t.decimal("rating").not_null().default("0");
+        t.integer("views").not_null().default("0");
+        t.date("publish_on");
+        t.timestamps();
+    });
+    m.add_index("posts", &["title"], true);
+}
+
+fn create_comments(m: &mut Schema) {
+    m.create_table("comments", |t| {
+        t.references("post");
+        t.text("body");
+        t.timestamps();
+    });
+}
+
+fn create_tags(m: &mut Schema) {
+    m.create_table("tags", |t| {
+        t.string("name");
+    });
+    m.create_table("taggings", |t| {
+        t.references("post");
+        t.references("tag");
+    });
+}
+
+fn migrations() -> Vec<Migration> {
+    vec![Migration::new("1", "CreatePosts", create_posts), Migration::new("2", "CreateComments", create_comments), Migration::new("3", "CreateTags", create_tags)]
+}
+
+fn params(pairs: &[(&str, &str)]) -> Params {
+    Params::from_pairs(pairs)
+}
+
+#[test]
+fn postgres() {
+    let Ok(url) = std::env::var("NAILS_TEST_DATABASE_URL") else {
+        eprintln!("skipping: set NAILS_TEST_DATABASE_URL to run the Postgres tests");
+        return;
+    };
+    let config = Config::Postgres(url);
+    nails::db::drop_database(&config).unwrap();
+    assert!(nails::db::create_database(&config).unwrap());
+    assert!(!nails::db::create_database(&config).unwrap(), "already exists");
+    nails::record::establish(config);
+    assert_eq!(with_connection(|c| Ok(c.dialect())).unwrap(), Dialect::Postgres);
+
+    migration::migrate(&migrations()).unwrap();
+    assert_eq!(migration::applied_versions().unwrap(), ["1", "2", "3"]);
+    let columns = with_connection(|c| c.columns("posts")).unwrap();
+    assert_eq!(columns, ["id", "title", "published", "rating", "views", "publish_on", "created_at", "updated_at"]);
+
+    // Types round-trip: bool, numeric, integer into int4, date, timestamps.
+    let day = Date::from_ymd_opt(2026, 12, 25).unwrap();
+    let mut post = Post::create(&params(&[("title", "Hello"), ("published", "1"), ("rating", "4.25"), ("views", "7"), ("publish_on", "2026-12-25")])).unwrap();
+    assert!(post.id > 0);
+    let found = Post::find(post.id).unwrap();
+    assert!(found.published);
+    assert_eq!((found.rating, found.views, found.publish_on), (4.25, 7, Some(day)));
+    assert_eq!(found.created_at, post.created_at, "microsecond timestamps survive");
+    assert_eq!(Post::where_eq("published", true).count().unwrap(), 1);
+    assert_eq!(Post::where_("views > ? AND title LIKE ?", &[&5, &"Hel%"]).count().unwrap(), 1);
+
+    // Validations that query, and the unique index behind them.
+    let duplicate = Post::create(&params(&[("title", "Hello")]));
+    assert!(matches!(duplicate, Err(Error::RecordInvalid(_))));
+    let raw = with_connection(|c| c.execute("INSERT INTO posts (title, created_at, updated_at) VALUES (?, ?, ?)", &["Hello".to_value(), nails::now().to_value(), nails::now().to_value()]));
+    assert!(matches!(raw, Err(Error::Database(ref m)) if m.contains("unique")), "{raw:?}");
+
+    // Updates and associations.
+    post.update(&params(&[("views", "8")])).unwrap();
+    assert_eq!(post.reload().unwrap().views, 8);
+    let comment = post.comments().create(&params(&[("body", "First")])).unwrap();
+    assert_eq!(comment.post().unwrap().id, post.id);
+    let mut rust = Tag { name: "rust".into(), ..Default::default() };
+    post.add_tag(&mut rust).unwrap();
+    assert_eq!(post.tag_ids().unwrap(), [rust.id]);
+    let posts = Post::query().includes(Post::COMMENTS).includes(Post::TAGS).load_included().unwrap();
+    assert_eq!((posts[0].many(Post::COMMENTS).len(), posts[0].many(Post::TAGS).len()), (1, 1));
+
+    // A failing transaction rolls back, and the connection stays usable.
+    let failed: Result<()> = transaction(|| {
+        Post::create(&params(&[("title", "Doomed")]))?;
+        Err(Error::Other("nope".into()))
+    });
+    assert!(failed.is_err());
+    assert_eq!(Post::where_eq("title", "Doomed").count().unwrap(), 0);
+    let nested: Result<()> = transaction(|| {
+        Post::create(&params(&[("title", "Outer")]))?;
+        let _ = transaction(|| -> Result<()> {
+            Post::create(&params(&[("title", "Inner")]))?;
+            Err(Error::Other("inner only".into()))
+        });
+        Ok(())
+    });
+    nested.unwrap();
+    assert_eq!((Post::where_eq("title", "Outer").count().unwrap(), Post::where_eq("title", "Inner").count().unwrap()), (1, 0));
+
+    // Foreign keys are enforced, but deferrable for fixtures.
+    let orphan = with_connection(|c| c.execute("INSERT INTO comments (post_id, body, created_at, updated_at) VALUES (?, ?, ?, ?)", &[999.to_value(), "x".to_value(), nails::now().to_value(), nails::now().to_value()]));
+    assert!(orphan.is_err());
+    let dir = std::env::temp_dir().join(format!("nails_pg_fixtures_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("comments.yml"), "later:\n  post: fixture_post\n  body: before its post\n").unwrap();
+    std::fs::write(dir.join("posts.yml"), "fixture_post:\n  title: From a fixture\n").unwrap();
+    nails::testing::load_fixtures(&dir).unwrap();
+    assert_eq!(nails::testing::fixture::<Comment>("later").post().unwrap().title, "From a fixture");
+    std::fs::write(dir.join("comments.yml"), "broken:\n  post: nobody\n  body: x\n").unwrap();
+    std::fs::remove_file(dir.join("posts.yml")).unwrap();
+    assert!(nails::testing::load_fixtures(&dir).is_err(), "a dangling reference fails when checks resume");
+    assert_eq!(Comment::where_eq("body", "x").count().unwrap(), 0, "and nothing from that load is kept");
+
+    // dependent: destroy, delete_all, ids.
+    let before = Comment::count().unwrap();
+    Post::find(post.id).unwrap().destroy().unwrap_err(); // taggings still point at it
+    Tagging::query().delete_all().unwrap();
+    Post::find(post.id).unwrap().destroy().unwrap();
+    assert_eq!(Comment::count().unwrap(), before - 1);
+
+    // Rollback and the schema dump.
+    migration::rollback(&migrations(), 1).unwrap();
+    assert!(!with_connection(|c| c.table_exists("taggings")).unwrap());
+    let schema = std::env::temp_dir().join(format!("nails_pg_schema_{}.sql", std::process::id()));
+    migration::dump_schema(&schema).unwrap();
+    let dump = std::fs::read_to_string(&schema).unwrap();
+    assert!(dump.contains("CREATE TABLE public.posts"), "{dump}");
+    assert!(dump.contains("-- Schema version: 2"));
+}

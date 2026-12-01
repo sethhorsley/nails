@@ -30,7 +30,7 @@ pub struct TestTransaction {
 
 impl TestTransaction {
     fn begin() -> Self {
-        with_connection(|c| c.execute_batch("SAVEPOINT nails_test")).expect("begin test transaction");
+        with_connection(|c| c.begin()).expect("begin test transaction");
         Self { open: true }
     }
 }
@@ -38,7 +38,7 @@ impl TestTransaction {
 impl Drop for TestTransaction {
     fn drop(&mut self) {
         if self.open {
-            let _ = with_connection(|c| c.execute_batch("ROLLBACK TO SAVEPOINT nails_test; RELEASE SAVEPOINT nails_test"));
+            let _ = with_connection(|c| c.rollback());
             crate::mailer::clear_deliveries();
         }
     }
