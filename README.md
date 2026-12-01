@@ -1,94 +1,305 @@
 # Nails
 
-Rails 8.1 conventions, in Rust. Same app layout, same generators, same REST
-routes, same scaffold output. The API is Rails-shaped Rust: synchronous
-controller and model code, no `.await`.
+Nails brings Rails 8.1 conventions to Rust. You get the same app layout, the same
+generators, the same REST routes and the same scaffold output. Under the hood
+it uses axum and tokio for HTTP, rusqlite for the database and minijinja for
+templates. Your own code stays synchronous, like Rails: models and controllers
+are plain functions with no `.await`. Views are `.html.jinja` files.
 
-## Try it
+If you know Rails, most of what you need is in the [Rails → Nails](#rails--nails)
+tables below.
 
-    cargo install --path crates/nails-cli
-    nails new blog && cd blog
-    nails generate scaffold Post title:string body:text published:boolean
-    nails db:migrate
-    nails server        # http://localhost:3000/posts
+## Quick start
+
+You need a Rust toolchain. Install the CLI from a checkout of this repo:
+
+```sh
+git clone https://github.com/wesleygrimes/nails
+cd nails
+cargo install --path crates/nails-cli
+```
+
+Generated apps depend on the `nails` crate by path, pointing at this checkout,
+so keep it where it is. Set `NAILS_PATH` to use a different copy.
+
+Then make an app:
+
+```sh
+nails new blog
+cd blog
+nails generate scaffold Post title:string body:text published:boolean
+nails db:migrate
+nails server        # http://localhost:3000/posts
+```
+
+`nails server` compiles the app, then rebuilds and restarts it when a `.rs`
+file changes. Compile errors show up in the browser. Run `nails` with no
+arguments to list every command.
+
+## A short tour
+
+The code below is what the generators write, plus a few lines added by hand.
+
+### Models
+
+A model is a struct with `#[derive(Model)]`. The table is the plural of the
+struct name. Associations are attributes; validations go in `Validations`.
+
+```rust
+use nails::prelude::*;
+
+#[derive(Model, Debug, Clone, Default)]
+#[has_many(Comment, dependent = destroy)]
+pub struct Post {
+    pub id: i64,
+    pub title: String,
+    pub body: String,
+    pub published: bool,
+    pub created_at: DateTime,
+    pub updated_at: DateTime,
+}
+
+impl Validations for Post {
+    fn validate(&self, errors: &mut Errors) {
+        errors.validates_presence_of("title", &self.title);
+    }
+}
+
+#[derive(Model, Debug, Clone, Default)]
+pub struct Comment {
+    pub id: i64,
+    #[belongs_to(Post)]
+    pub post_id: i64,
+    pub body: String,
+    pub created_at: DateTime,
+    pub updated_at: DateTime,
+}
+```
+
+That gives you `post.comments()`, `comment.post()`, `Post::find(id)`,
+`Post::where_eq("title", "x").order("created_at DESC").load()` and the rest.
+
+### Controllers
+
+Controllers implement `Controller`. This is the scaffold's `create`:
+
+```rust
+fn create(c: &mut Ctx) -> Result<Response> {
+    let mut post = Post::new(&post_params(c)?);
+
+    match post.save() {
+        Ok(()) => c.respond_to(
+            |c| {
+                c.flash("notice", "Post was successfully created.");
+                c.redirect_to(c.path_for("post", &post))
+            },
+            |c| Ok(c.render_status("show", 201, context! { post })?.location(&c.url_for("post", &post))),
+        ),
+        Err(Error::RecordInvalid(errors)) => c.respond_to(
+            |c| c.render_status("new", 422, context! { post, errors }),
+            |c| c.render_json(422, &errors.as_json()),
+        ),
+        Err(e) => Err(e),
+    }
+}
+
+// Only allow a list of trusted parameters through.
+fn post_params(c: &Ctx) -> Result<Params> {
+    c.params().expect("post", &["title", "body", "published"])
+}
+```
+
+Routes live in `config/routes.rs`:
+
+```rust
+pub fn draw(r: &mut Routes) {
+    r.resources::<PostsController>("posts");
+    r.get("/up", nails::health::show).as_("nails_health_check");
+}
+```
+
+### Views
+
+Views are Jinja templates in `app/views`. Rails helpers keep their names and
+use Jinja call syntax. This is the scaffold's `index.html.jinja`:
+
+```jinja
+<p style="color: green">{{ notice }}</p>
+
+{{ content_for("title", "Posts") }}
+
+<h1>Posts</h1>
+
+<div id="posts">
+  {% for post in posts %}
+    {% include "posts/_post.html.jinja" %}
+    <p>
+      {{ link_to("Show this post", post_path(post)) }}
+    </p>
+  {% endfor %}
+</div>
+
+{{ link_to("New post", new_post_path()) }}
+```
+
+### Tests
+
+`nails test` runs `test/`. Each test gets its own database, loaded with the
+YAML fixtures in `test/fixtures` and rolled back at the end. The scaffold
+writes integration tests like this one:
+
+```rust
+#[test]
+fn should_create_post() {
+    let (mut t, post) = setup();
+    assert_difference(|| Post::count().unwrap(), 1, || {
+        t.post(&t.path("posts"), &[("post[title]", post.title.clone()), ("post[body]", post.body.clone()), ("post[published]", post.published.to_string())]);
+    });
+    t.assert_redirected_to(&t.path_for("post", &Post::last().unwrap().unwrap()));
+}
+```
+
+System tests drive headless Chrome. `nails g system_test posts` creates
+`test/system/posts_test.rs`, and `nails test:system` runs it:
+
+```rust
+#[test]
+fn creating_a_post() {
+    let t = browser();
+    t.visit(&t.path("posts"));
+    t.click_on("New post");
+
+    t.fill_in("Title", "Hello");
+    t.click_on("Create Post");
+
+    t.assert_text("Post was successfully created.");
+}
+```
+
+A failing system test saves a screenshot to `tmp/screenshots/`.
 
 ## Rails → Nails
 
-| Rails                                  | Nails                                              |
-|----------------------------------------|----------------------------------------------------|
-| `class Post < ApplicationRecord`       | `#[derive(Model)] struct Post`                     |
-| `validates :title, presence: true`     | `errors.validates_presence_of("title", &self.title)` |
-| `Post.find(params.expect(:id))`        | `Post::find(c.params().id()?)`                     |
-| `params.expect(post: [:title])`        | `c.params().expect("post", &["title"])`            |
-| `Post.where(title: "x").order(...)`    | `Post::where_eq("title", "x").order("...").load()` |
+### Active Record
+
+| Rails | Nails |
+|---|---|
+| `class Post < ApplicationRecord` | `#[derive(Model)] struct Post` |
+| `validates :title, presence: true` | `errors.validates_presence_of("title", &self.title)` |
+| `Post.find(params.expect(:id))` | `Post::find(c.params().id()?)` |
+| `Post.where(title: "x").order(...)` | `Post::where_eq("title", "x").order("...").load()` |
+| `Post.where(id: [1, 2])`, `joins(...)` | `.where_in("id", &[1, 2])`, `.joins("INNER JOIN ...")` |
+| `Post.where(...).ids`, `delete_all`, `destroy_all` | same names on `Relation` |
+| `before_save :set_slug` | `#[nails(callbacks)]` + `impl Callbacks { fn before_save }` |
+| `ActiveRecord::Base.transaction { }` | `nails::transaction(\|\| { ... })` (nests via savepoints) |
+| `ActiveRecord::Base.connection.select_all(sql)` | `nails::record::with_connection(\|c\| c.query(sql, &[id.to_value()]))` |
+
+### Associations
+
+| Rails | Nails |
+|---|---|
 | `has_many :comments, dependent: :destroy` | `#[has_many(Comment, dependent = destroy)]` on the struct |
-| `belongs_to :post`                     | `#[belongs_to(Post)] pub post_id: i64`             |
+| `belongs_to :post` | `#[belongs_to(Post)] pub post_id: i64` |
 | `has_one :profile, dependent: :destroy` | `#[has_one(Profile, dependent = destroy)]` → `profile()`, `create_profile` |
-| `has_many :tags, through: :taggings`   | `#[has_many(Tag, through = Tagging)]` → `post.tags()` |
+| `has_many :tags, through: :taggings` | `#[has_many(Tag, through = Tagging)]` → `post.tags()` |
+| `post.comments.create(params)` | `post.comments().create(&params)?` |
+| `post.comments << comment`, `post.comment_ids` | `post.add_comment(&mut comment)?`, `post.comment_ids()?` |
+| `post.tags << tag`, `post.tags.delete(tag)` | `post.add_tag(&mut tag)?`, `post.remove_tag(&tag)?` (join records only) |
+| `post.tag_ids = [1, 2]` | `post.set_tag_ids(&[1, 2])?` (in a transaction) |
+| `Post.includes(:comments, :user)` | `Post::query().includes(Post::COMMENTS).includes(Post::USER).load_included()?` |
+| `post.comments` (preloaded) | `post.many(Post::COMMENTS)`; `{{ post.comments }}` in templates |
 | `belongs_to :commentable, polymorphic: true` | `#[belongs_to(polymorphic)] commentable_id` + `commentable_type: String` → `comment.commentable::<Post>()?` (`None` for another type), `set_commentable(&post)` |
 | `has_many :comments, as: :commentable` | `#[has_many(Comment, as = commentable)]` (also `has_one`, `dependent = destroy`, `includes`) |
 | `g model Comment commentable:references{polymorphic}` | same; `t.references_polymorphic("commentable")` in the migration |
-| fixtures: `commentable: one (Post)`    | same                                               |
-| `post.comments << comment`, `post.comment_ids` | `post.add_comment(&mut comment)?`, `post.comment_ids()?` |
-| `post.tags << tag`, `post.tags.delete(tag)` | `post.add_tag(&mut tag)?`, `post.remove_tag(&tag)?` (join records only) |
-| `post.tag_ids = [1, 2]`                | `post.set_tag_ids(&[1, 2])?` (in a transaction)    |
-| `ActiveRecord::Base.connection.select_all(sql)` | `with_connection(\|c\| c.query(sql, &[id.to_value()]))` (`nails::db`) |
-| `Post.where(...).ids`, `delete_all`, `destroy_all` | same names on `Relation`               |
-| `Post.includes(:comments, :user)`      | `Post::query().includes(Post::COMMENTS).includes(Post::USER).load_included()?` |
-| `post.comments` (preloaded)            | `post.many(Post::COMMENTS)`; `{{ post.comments }}` in templates |
-| `Post.where(id: [1, 2])`, `joins(...)` | `.where_in("id", &[1, 2])`, `.joins("INNER JOIN ...")` |
-| `assert_queries_count(2) { }`          | `assert_queries_count(2, \|\| { ... })`             |
-| `post.comments.create(params)`         | `post.comments().create(&params)?`                 |
-| `before_save :set_slug`                | `#[nails(callbacks)]` + `impl Callbacks { fn before_save }` |
+| fixtures: `commentable: one (Post)` | same |
+
+### Controllers, routes and views
+
+| Rails | Nails |
+|---|---|
+| `resources :posts` | `r.resources::<PostsController>("posts")` |
+| `root "posts#index"` | `r.root(PostsController::index)` |
+| `params.expect(post: [:title])` | `c.params().expect("post", &["title"])` |
 | `before_action :authenticate, only: [:edit]` | `fn before_action(c)` + `c.action_in(&["edit"])` |
-| `ActiveRecord::Base.transaction { }`   | `nails::transaction(\|\| { ... })` (nests via savepoints) |
-| `resources :posts`                     | `r.resources::<PostsController>("posts")`          |
-| `root "posts#index"`                   | `r.root(PostsController::index)`                   |
-| `redirect_to @post, notice: "..."`     | `c.flash("notice", "..."); c.redirect_to(c.path_for("post", &post))` |
+| `redirect_to @post, notice: "..."` | `c.flash("notice", "..."); c.redirect_to(c.path_for("post", &post))` |
 | `render :new, status: :unprocessable_entity` | `c.render_status("new", 422, context! { post, errors })` |
-| `respond_to { \|format\| format.json { } }` | `c.respond_to(\|c\| html..., \|c\| json...)`         |
-| `index.json.jbuilder`                  | `index.json.jinja` (values auto JSON-encoded)      |
-| `render json: @post.errors, status: 422` | `c.render_json(422, &errors.as_json())`          |
-| `rails new --api`                      | `nails new --api` (no sessions, CSRF or views)     |
-| `CleanupJob.perform_later(post)`       | `CleanupJob { post_id }.perform_later()?`          |
-| `set(wait: 1.hour).perform_later`      | `.perform_later_in(Duration::from_secs(3600))`     |
-| Solid Queue / `bin/jobs`               | `nails_jobs` SQLite table / `nails jobs` (in-server in development) |
+| `respond_to { \|format\| format.json { } }` | `c.respond_to(\|c\| html..., \|c\| json...)` |
+| `render json: @post.errors, status: 422` | `c.render_json(422, &errors.as_json())` |
+| `cookies.signed[:user_id]`, `cookies.encrypted[:token]` | `c.cookies.signed("user_id")`, `c.cookies.encrypted("token")` |
+| `app/views/posts/index.html.erb` | `app/views/posts/index.html.jinja` |
+| `index.json.jbuilder` | `index.json.jinja` (values auto JSON-encoded) |
+| `<%= yield %>` / `content_for :title` | `{{ yield }}` / `{{ content_for("title", "...") }}` |
+| `link_to`, `button_to`, `form_with` | same names, Jinja call syntax |
+| `rails new --api` | `nails new --api` (no sessions, CSRF or views) |
+
+### Jobs and mail
+
+| Rails | Nails |
+|---|---|
+| `CleanupJob.perform_later(post)` | `CleanupJob { post_id }.perform_later()?` |
+| `set(wait: 1.hour).perform_later` | `.perform_later_in(Duration::from_secs(3600))` |
+| Solid Queue / `bin/jobs` | `nails_jobs` SQLite table / `nails jobs` (in-server in development) |
 | `UserMailer.with(user:).welcome.deliver_later` | `UserMailer::welcome(&user).deliver_later()?` |
 | letter_opener / `ActionMailer::Base.deliveries` | `/nails/mails` in development / `nails::mailer::deliveries()` in test |
-| `bin/rails test`                       | `nails test` (each test: own in-memory DB, rolled back) |
+
+### Testing
+
+| Rails | Nails |
+|---|---|
+| `bin/rails test` | `nails test` (each test: own in-memory DB, rolled back) |
 | `test/fixtures/posts.yml`, `posts(:one)` | same YAML, `fixture::<Post>("one")` (same ids as Rails) |
 | `get posts_url; assert_response :success` | `t.get(&t.path("posts")); t.assert_response("success")` |
 | `assert_select "h1", "Posts"`, `count: 2` | `t.assert_select_text("h1", "Posts")`, `t.assert_select_count("li", 2)` |
-| `bin/rails test:system`                | `nails test:system` (headless Chrome; fixtures reloaded per test, one test at a time) |
-| `bin/rails g system_test posts`        | `nails g system_test posts` (the first adds test/system and the `system-tests` feature) |
+| `assert_difference("Post.count") { }` | `assert_difference(\|\| Post::count().unwrap(), 1, \|\| { ... })` |
+| `assert_queries_count(2) { }` | `assert_queries_count(2, \|\| { ... })` |
+| `assert_enqueued_jobs`, `assert_emails` | same names, plus `perform_enqueued_jobs()` |
+| `bin/rails test:system` | `nails test:system` (headless Chrome; fixtures reloaded per test, one test at a time) |
+| `bin/rails g system_test posts` | `nails g system_test posts` (the first adds test/system and the `system-tests` feature) |
 | `visit posts_url; click_on "New post"` | `t.visit(&t.path("posts")); t.click_on("New post")` |
 | `fill_in "Title", with: "Hi"`, `check`, `select` | `t.fill_in("Title", "Hi")`, `t.check(..)`, `t.select(option, from)` |
 | `assert_text`, `assert_selector`, `assert_current_path` | same names, retried for 5s; a failure saves `tmp/screenshots/*.png` |
-| `assert_difference("Post.count") { }`  | `assert_difference(\|\| Post::count().unwrap(), 1, \|\| { ... })` |
-| `assert_enqueued_jobs`, `assert_emails` | same names, plus `perform_enqueued_jobs()`        |
-| `bin/rails server` (code reloading)    | `nails server`: rebuilds and restarts on `.rs` changes; compile errors show in the browser |
-| `bin/rails runner "Post.count"`        | `nails runner 'Post::count()?'`                    |
-| `bin/rails generate script backfill`   | `nails g script backfill` → `nails runner script/backfill.rs` |
-| `bin/rails console`                    | `nails console` (one expression per line, no saved variables) |
-| `bin/rails dbconsole`                  | `nails dbconsole` (sqlite3)                        |
+
+### Command line
+
+| Rails | Nails |
+|---|---|
+| `bin/rails server` (code reloading) | `nails server`: rebuilds and restarts on `.rs` changes; compile errors show in the browser |
+| `bin/rails db:migrate`, `routes`, `s` | `nails db:migrate`, `nails routes`, `nails s` |
+| `bin/rails runner "Post.count"` | `nails runner 'Post::count()?'` |
+| `bin/rails generate script backfill` | `nails g script backfill` → `nails runner script/backfill.rs` |
+| `bin/rails console` | `nails console` (one expression per line, no saved variables) |
+| `bin/rails dbconsole` | `nails dbconsole` (sqlite3) |
 | `config/credentials.yml.enc` + `master.key` | same files (AES-128-GCM; YAML payload, not Rails-interchangeable) |
-| `bin/rails credentials:edit -e production` | `nails credentials:edit -e production`         |
-| `Rails.application.credentials.dig(:aws, :key)` | `nails::credentials().get("aws.key")`     |
-| `cookies.signed[:user_id]`, `cookies.encrypted[:token]` | `c.cookies.signed("user_id")`, `c.cookies.encrypted("token")` |
-| `app/views/posts/index.html.erb`       | `app/views/posts/index.html.jinja`                 |
-| `<%= yield %>` / `content_for :title`  | `{{ yield }}` / `{{ content_for("title", "...") }}` |
-| `link_to`, `button_to`, `form_with`    | same names, Jinja call syntax                      |
-| `bin/rails db:migrate`, `routes`, `s`  | `nails db:migrate`, `nails routes`, `nails s`      |
+| `bin/rails credentials:edit -e production` | `nails credentials:edit -e production` |
+| `Rails.application.credentials.dig(:aws, :key)` | `nails::credentials().get("aws.key")` |
 
-## Layout
+Generators: `scaffold`, `model`, `migration`, `controller`, `job`, `mailer`,
+`script` and `system_test`. Field types: `string`, `text`, `integer`, `float`,
+`decimal`, `boolean`, `date`, `datetime` and `references`.
 
-- `crates/nails`: the framework (ActiveRecord, ActionController, ActionView, routing, migrations, sessions/CSRF/flash)
+## Workspace layout
+
+- `crates/nails`: the framework (Active Record, controllers, views, routing,
+  migrations, sessions/CSRF/flash, jobs, mail, test helpers)
 - `crates/nails-macros`: `#[derive(Model)]`
-- `crates/nails-cli`: the `nails` command
+- `crates/nails-cli`: the `nails` command, generators and app templates
 
 ## Not built yet
 
-`includes` on a polymorphic belongs_to,
-removing a reference column (SQLite needs a table rebuild), Action Cable,
-Active Storage, a stateful console, Postgres/MySQL,
-and Kamal deploys.
+- `includes` on a polymorphic `belongs_to`
+- Removing a reference column (SQLite needs a table rebuild)
+- Action Cable and Active Storage
+- A console that keeps variables between lines
+- Kamal deploys
+
+SQLite is the only database for now.
+
+## Working on Nails
+
+```sh
+cargo test --workspace                    # framework, macros and CLI
+cargo test -p nails --features system-tests   # adds the headless Chrome code
+```
+
+System tests look for Chrome on the usual paths. Set `CHROME_PATH` to point at
+a different binary.
