@@ -43,6 +43,24 @@ pub fn database_path() -> Option<&'static Path> {
     DATABASE.get().map(PathBuf::as_path)
 }
 
+/// Whether the record a polymorphic `belongs_to` points at exists. The table
+/// comes from the type by convention (`"BlogPost"` -> `blog_posts`), so a
+/// model with a custom `#[nails(table = ...)]` can't be a polymorphic target.
+pub fn polymorphic_record_exists(type_name: &str, id: i64) -> bool {
+    if type_name.is_empty() {
+        return false;
+    }
+    let table = cruet::to_plural(&cruet::to_snake_case(type_name));
+    with_connection(|c| {
+        let known: bool = c.query_row("SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?", [&table], |r| r.get(0))?;
+        if !known {
+            return Ok(false);
+        }
+        Ok(c.query_row(&format!("SELECT COUNT(*) > 0 FROM \"{table}\" WHERE \"id\" = ?"), [id], |r| r.get(0))?)
+    })
+    .unwrap_or(false)
+}
+
 /// Runs `f` with this thread's connection, opening it on first use. Each
 /// worker thread keeps its own SQLite connection, so there is no pool to manage.
 pub fn with_connection<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -472,6 +490,14 @@ impl<M: Model> Relation<M> {
     /// Restricts to `column = value` and stamps it onto records built from
     /// this relation. Backs the `has_many` methods.
     pub fn scoped(self, column: &str, value: i64) -> Self {
+        let mut rel = self.where_eq(column, value);
+        rel.scope.push((column.to_string(), value.to_string()));
+        rel
+    }
+
+    /// Like [`scoped`](Self::scoped) for a text column, such as the
+    /// `commentable_type` of `has_many :comments, as: :commentable`.
+    pub fn scoped_text(self, column: &str, value: &str) -> Self {
         let mut rel = self.where_eq(column, value);
         rel.scope.push((column.to_string(), value.to_string()));
         rel

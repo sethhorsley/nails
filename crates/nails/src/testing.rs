@@ -110,8 +110,18 @@ pub fn load_fixtures(dir: &Path) -> Result<()> {
                 if columns.contains(&key) {
                     row.insert(key, yaml_to_value(&value));
                 } else if columns.contains(&format!("{key}_id")) {
-                    // `post: one` refers to the posts fixture labelled one.
-                    let id = value.as_str().map(fixture_id).map(Value::Integer).unwrap_or(Value::Null);
+                    // `post: one` refers to the posts fixture labelled one;
+                    // `commentable: one (Post)` also sets commentable_type.
+                    let reference = value.as_str().unwrap_or_default();
+                    let typed = reference.strip_suffix(')').and_then(|r| r.split_once(" ("));
+                    let label = typed.map(|(label, _)| label).unwrap_or(reference);
+                    if let Some((_, type_name)) = typed {
+                        if !columns.contains(&format!("{key}_type")) {
+                            return Err(Error::Other(format!("fixture {table}({label}): table has no column {key}_type")));
+                        }
+                        row.insert(format!("{key}_type"), Value::Text(type_name.to_string()));
+                    }
+                    let id = if value.is_string() { Value::Integer(fixture_id(label)) } else { Value::Null };
                     row.insert(format!("{key}_id"), id);
                 } else {
                     return Err(Error::Other(format!("fixture {table}({label}): table has no column {key}")));

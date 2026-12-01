@@ -23,6 +23,13 @@ use syn::{Data, DeriveInput, Fields, Ident, LitStr, Path, parse_macro_input};
 ///   `create_profile`; `dependent = destroy` works here too.
 /// - `#[has_many(Tag, through = Tagging)]` adds `post.tags()` via a JOIN.
 ///
+/// Polymorphic associations:
+/// - `#[belongs_to(polymorphic)]` on a `commentable_id: i64` field, next to a
+///   `commentable_type: String` field, adds `comment.commentable::<Post>()`
+///   (`None` when it points at another type) and `set_commentable(&post)`.
+/// - `#[has_many(Comment, as = commentable)]` (or `has_one`) on the target
+///   adds `post.comments()`, scoped by id and type.
+///
 /// Every association also gets a typed constant (`Post::COMMENTS`) for
 /// eager loading with `.includes(...)`.
 ///
@@ -42,10 +49,13 @@ struct HasMany {
     dependent_destroy: bool,
     through: Option<Path>,
     one: bool,
+    /// `as = commentable`: the other side is a polymorphic belongs_to.
+    as_name: Option<String>,
 }
 
 struct BelongsTo {
-    model: Path,
+    /// None for `polymorphic`.
+    model: Option<Path>,
     field: Ident,
     optional: bool,
 }
@@ -92,14 +102,21 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     }
                     let v: Path = meta.value()?.parse()?;
                     assoc.as_mut().ok_or_else(|| meta.error("name the model first"))?.through = Some(v);
+                } else if meta.path.is_ident("as") {
+                    let v: Ident = meta.value()?.parse()?;
+                    assoc.as_mut().ok_or_else(|| meta.error("name the model first"))?.as_name = Some(v.to_string());
                 } else if assoc.is_none() {
-                    assoc = Some(HasMany { model: meta.path.clone(), foreign_key: None, dependent_destroy: false, through: None, one });
+                    assoc = Some(HasMany { model: meta.path.clone(), foreign_key: None, dependent_destroy: false, through: None, one, as_name: None });
                 } else {
-                    return Err(meta.error("expected `dependent = destroy`, `foreign_key = \"...\"` or `through = Model`"));
+                    return Err(meta.error("expected `dependent = destroy`, `foreign_key = \"...\"`, `through = Model` or `as = name`"));
                 }
                 Ok(())
             })?;
-            has_many.push(assoc.ok_or_else(|| syn::Error::new_spanned(attr, "expected #[has_many(Model)] or #[has_one(Model)]"))?);
+            let assoc = assoc.ok_or_else(|| syn::Error::new_spanned(attr, "expected #[has_many(Model)] or #[has_one(Model)]"))?;
+            if assoc.as_name.is_some() && (assoc.through.is_some() || assoc.foreign_key.is_some()) {
+                return Err(syn::Error::new_spanned(attr, "`as` can't be combined with `through` or `foreign_key`"));
+            }
+            has_many.push(assoc);
         }
     }
     let param_key = cruet::to_snake_case(&model_name);
@@ -118,8 +135,10 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("optional") && assoc.is_some() {
                     assoc.as_mut().unwrap().optional = true;
+                } else if meta.path.is_ident("polymorphic") && assoc.is_none() {
+                    assoc = Some(BelongsTo { model: None, field: f.ident.clone().unwrap(), optional: false });
                 } else if assoc.is_none() {
-                    assoc = Some(BelongsTo { model: meta.path.clone(), field: f.ident.clone().unwrap(), optional: false });
+                    assoc = Some(BelongsTo { model: Some(meta.path.clone()), field: f.ident.clone().unwrap(), optional: false });
                 } else {
                     return Err(meta.error("expected `optional`"));
                 }
@@ -130,6 +149,15 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     }
 
     let all: Vec<_> = fields.named.iter().map(|f| f.ident.clone().unwrap()).collect();
+    for a in belongs_to.iter().filter(|a| a.model.is_none()) {
+        let name = a.field.to_string();
+        let Some(base) = name.strip_suffix("_id") else {
+            return Err(syn::Error::new_spanned(&a.field, "a polymorphic belongs_to goes on a `<name>_id` field"));
+        };
+        if !all.iter().any(|f| *f == format!("{base}_type")) {
+            return Err(syn::Error::new_spanned(&a.field, format!("a polymorphic belongs_to needs a `{base}_type: String` field")));
+        }
+    }
     if !all.iter().any(|f| f == "id") {
         return Err(syn::Error::new_spanned(ident, "Model requires an `id: i64` field"));
     }
@@ -154,7 +182,24 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         let name = assoc_name(a);
         let method = format_ident!("{}", name);
         let constant = format_ident!("{}", name.to_uppercase());
-        let fk = a.foreign_key.clone().unwrap_or_else(|| format!("{param_key}_id"));
+        let fk = match &a.as_name {
+            Some(as_name) => format!("{as_name}_id"),
+            None => a.foreign_key.clone().unwrap_or_else(|| format!("{param_key}_id")),
+        };
+        let (scope, kind) = match &a.as_name {
+            Some(as_name) => {
+                let type_column = format!("{as_name}_type");
+                let variant = if a.one { quote! { HasOneAs } } else { quote! { HasManyAs } };
+                (
+                    quote! { .scoped(#fk, self.id).scoped_text(#type_column, #model_name) },
+                    quote! { ::nails::AssociationKind::#variant { foreign_key: #fk, type_column: #type_column, type_name: #model_name } },
+                )
+            }
+            None => {
+                let variant = if a.one { quote! { HasOne } } else { quote! { HasMany } };
+                (quote! { .scoped(#fk, self.id) }, quote! { ::nails::AssociationKind::#variant { foreign_key: #fk } })
+            }
+        };
         if let Some(through) = &a.through {
             let target_key = format!("{}_id", cruet::to_snake_case(&last_ident(model)));
             return quote! {
@@ -177,26 +222,26 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             let build = format_ident!("build_{}", name);
             let create = format_ident!("create_{}", name);
             return quote! {
-                pub const #constant: ::nails::Association<#ident, #model> = ::nails::Association::new(#name, ::nails::AssociationKind::HasOne { foreign_key: #fk });
+                pub const #constant: ::nails::Association<#ident, #model> = ::nails::Association::new(#name, #kind);
 
                 pub fn #method(&self) -> ::nails::Result<Option<#model>> {
-                    ::nails::Relation::<#model>::new().scoped(#fk, self.id).first()
+                    ::nails::Relation::<#model>::new() #scope .first()
                 }
 
                 pub fn #build(&self, attributes: &::nails::Params) -> #model {
-                    ::nails::Relation::<#model>::new().scoped(#fk, self.id).build(attributes)
+                    ::nails::Relation::<#model>::new() #scope .build(attributes)
                 }
 
                 pub fn #create(&self, attributes: &::nails::Params) -> ::nails::Result<#model> {
-                    ::nails::Relation::<#model>::new().scoped(#fk, self.id).create(attributes)
+                    ::nails::Relation::<#model>::new() #scope .create(attributes)
                 }
             };
         }
         quote! {
-            pub const #constant: ::nails::Association<#ident, #model> = ::nails::Association::new(#name, ::nails::AssociationKind::HasMany { foreign_key: #fk });
+            pub const #constant: ::nails::Association<#ident, #model> = ::nails::Association::new(#name, #kind);
 
             pub fn #method(&self) -> ::nails::Relation<#model> {
-                ::nails::Relation::<#model>::new().scoped(#fk, self.id)
+                ::nails::Relation::<#model>::new() #scope
             }
         }
     });
@@ -219,11 +264,30 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
     // belongs_to: comment.post() -> Result<Post>, plus Comment::POST
     let belongs_to_methods = belongs_to.iter().map(|a| {
-        let model = &a.model;
         let field = &a.field;
         let name = field.to_string();
         let base = name.strip_suffix("_id").unwrap_or(&name).to_string();
         let method = format_ident!("{}", base);
+        let Some(model) = &a.model else {
+            let type_field = format_ident!("{}_type", base);
+            let setter = format_ident!("set_{}", base);
+            return quote! {
+                /// The record this points at, when it is a `T`; `None` when
+                /// it points at another type or at nothing.
+                pub fn #method<T: ::nails::Model>(&self) -> ::nails::Result<Option<T>> {
+                    if self.#type_field != <T as ::nails::Model>::MODEL_NAME {
+                        return Ok(None);
+                    }
+                    ::nails::Relation::<T>::new().where_eq("id", self.#field).first()
+                }
+
+                /// Points this at `record`, setting both the id and the type.
+                pub fn #setter<T: ::nails::Model>(&mut self, record: &T) {
+                    self.#type_field = <T as ::nails::Model>::MODEL_NAME.to_string();
+                    self.#field = ::nails::Model::id(record);
+                }
+            };
+        };
         let constant = format_ident!("{}", base.to_uppercase());
         quote! {
             pub const #constant: ::nails::Association<#ident, #model> = ::nails::Association::new(#base, ::nails::AssociationKind::BelongsTo { foreign_key: #name });
@@ -234,11 +298,18 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         }
     });
     let belongs_to_checks = belongs_to.iter().filter(|a| !a.optional).map(|a| {
-        let model = &a.model;
         let field = &a.field;
         let name = field.to_string();
         let attr = name.strip_suffix("_id").unwrap_or(&name).to_string();
         let message = "must exist";
+        let Some(model) = &a.model else {
+            let type_field = format_ident!("{}_type", attr);
+            return quote! {
+                if !::nails::record::polymorphic_record_exists(&self.#type_field, self.#field) {
+                    errors.add(#attr, #message);
+                }
+            };
+        };
         quote! {
             if !<#model as ::nails::Model>::exists(self.#field).unwrap_or(false) {
                 errors.add(#attr, #message);

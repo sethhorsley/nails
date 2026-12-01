@@ -108,6 +108,16 @@ impl Table {
         self.columns.last_mut().unwrap()
     }
 
+    /// `t.references :commentable, polymorphic: true`: `commentable_type` and
+    /// `commentable_id`, indexed together. There is no foreign key, since the
+    /// id can point at any table.
+    pub fn references_polymorphic(&mut self, name: &str) {
+        let (type_column, id_column) = (format!("{name}_type"), format!("{name}_id"));
+        self.columns.push(Column { null: false, ..Column::new(&type_column, "varchar") });
+        self.columns.push(Column { null: false, ..Column::new(&id_column, "integer") });
+        self.indexes.push((vec![type_column, id_column], false));
+    }
+
     pub fn index(&mut self, columns: &[&str], unique: bool) {
         self.indexes.push((columns.iter().map(|c| c.to_string()).collect(), unique));
     }
@@ -143,21 +153,21 @@ impl Schema {
         self.ops.push(Op::DropTable { name: name.into() });
     }
 
-    /// `add_column :posts, :published, :boolean`; configure with the closure.
+    /// `add_column :posts, :published, :boolean`. A `references` column
+    /// (`"author_id"` or `"author"`) is `add_reference`: indexed, and
+    /// nullable, since SQLite can't add a NOT NULL column without a default.
     pub fn add_column(&mut self, table: &str, name: &str, kind: &str) {
-        let mut t = Table::default();
-        add_typed(&mut t, name, kind);
-        let column = t.columns.remove(0);
+        let column = typed_column(name, kind);
+        let indexed = column.references.is_some().then(|| column.name.clone());
         self.ops.push(Op::AddColumn { table: table.into(), column });
+        if let Some(column) = indexed {
+            self.ops.push(Op::AddIndex { table: table.into(), columns: vec![column], unique: false });
+        }
     }
 
     /// Reversible when the type is given, like Rails.
     pub fn remove_column(&mut self, table: &str, name: &str, kind: Option<&str>) {
-        let definition = kind.map(|k| {
-            let mut t = Table::default();
-            add_typed(&mut t, name, k);
-            t.columns.remove(0)
-        });
+        let definition = kind.map(|k| typed_column(name, k));
         self.ops.push(Op::RemoveColumn { table: table.into(), column: name.into(), definition });
     }
 
@@ -179,6 +189,17 @@ impl Schema {
     }
 }
 
+/// One column for add_column / remove_column.
+fn typed_column(name: &str, kind: &str) -> Column {
+    let mut t = Table::default();
+    add_typed(&mut t, name, kind);
+    let mut column = t.columns.remove(0);
+    if column.references.is_some() {
+        column.null = true;
+    }
+    column
+}
+
 fn add_typed(t: &mut Table, name: &str, kind: &str) {
     match kind {
         "string" => t.string(name),
@@ -193,7 +214,7 @@ fn add_typed(t: &mut Table, name: &str, kind: &str) {
         "time" => t.time(name),
         "binary" => t.binary(name),
         "json" => t.json(name),
-        "references" | "belongs_to" => t.references(name),
+        "references" | "belongs_to" => t.references(name.strip_suffix("_id").unwrap_or(name)),
         other => panic!("unknown column type `{other}` for `{name}`"),
     };
 }

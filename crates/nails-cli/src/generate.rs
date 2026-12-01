@@ -80,23 +80,48 @@ struct Field {
 }
 
 impl Field {
+    /// `commentable:references{polymorphic}` becomes two fields: the
+    /// reference (`commentable_id`) and its `commentable_type`.
     fn parse(args: &[String]) -> Result<Vec<Field>, String> {
-        args.iter()
-            .map(|a| {
-                let mut parts = a.split(':');
-                let name = cruet::to_snake_case(parts.next().unwrap_or_default());
-                let kind = parts.next().unwrap_or("string").to_string();
-                let known = ["string", "text", "integer", "float", "decimal", "boolean", "date", "datetime", "timestamp", "references", "belongs_to"];
-                if !known.contains(&kind.as_str()) {
-                    return Err(format!("Could not generate field '{name}' with unknown type '{kind}'."));
-                }
-                Ok(Field { name, kind })
-            })
-            .collect()
+        let mut fields = vec![];
+        for a in args {
+            let mut parts = a.split(':');
+            let name = cruet::to_snake_case(parts.next().unwrap_or_default());
+            let kind = parts.next().unwrap_or("string").to_string();
+            if matches!(kind.as_str(), "references{polymorphic}" | "belongs_to{polymorphic}") {
+                fields.push(Field { name: name.clone(), kind: "polymorphic".into() });
+                fields.push(Field { name: format!("{name}_type"), kind: "polymorphic_type".into() });
+                continue;
+            }
+            let known = ["string", "text", "integer", "float", "decimal", "boolean", "date", "datetime", "timestamp", "references", "belongs_to"];
+            if !known.contains(&kind.as_str()) {
+                return Err(format!("Could not generate field '{name}' with unknown type '{kind}'."));
+            }
+            fields.push(Field { name, kind });
+        }
+        Ok(fields)
     }
 
     fn is_reference(&self) -> bool {
-        self.kind == "references" || self.kind == "belongs_to"
+        matches!(self.kind.as_str(), "references" | "belongs_to" | "polymorphic")
+    }
+
+    /// The `#[belongs_to(...)]` line for the model struct, if any.
+    fn belongs_to_attribute(&self) -> String {
+        match self.kind.as_str() {
+            "polymorphic" => "    #[belongs_to(polymorphic)]\n".into(),
+            _ if self.is_reference() => format!("    #[belongs_to({})]\n", cruet::to_pascal_case(&self.name)),
+            _ => String::new(),
+        }
+    }
+
+    /// The type for `add_column` / `remove_column`.
+    fn column_kind(&self) -> &str {
+        match self.kind.as_str() {
+            "polymorphic" => "integer",
+            "polymorphic_type" => "string",
+            k => k,
+        }
     }
 
     fn column(&self) -> String {
@@ -105,7 +130,7 @@ impl Field {
 
     fn rust_type(&self) -> &'static str {
         match self.kind.as_str() {
-            "integer" | "references" | "belongs_to" => "i64",
+            "integer" | "references" | "belongs_to" | "polymorphic" => "i64",
             "float" | "decimal" => "f64",
             "boolean" => "bool",
             "date" => "Option<Date>",
@@ -117,6 +142,8 @@ impl Field {
     fn migration_line(&self) -> String {
         match self.kind.as_str() {
             "references" | "belongs_to" => format!("        t.references({:?});\n", self.name),
+            "polymorphic" => format!("        t.references_polymorphic({:?});\n", self.name),
+            "polymorphic_type" => String::new(),
             "timestamp" => format!("        t.datetime({:?});\n", self.name),
             k => format!("        t.{k}({:?});\n", self.name),
         }
@@ -125,7 +152,8 @@ impl Field {
     /// A sample value for `test/fixtures/*.yml`, like Rails' MyString.
     fn fixture_line(&self) -> String {
         let value = match self.kind.as_str() {
-            "references" | "belongs_to" => "one".to_string(),
+            "references" | "belongs_to" | "polymorphic" => "one".to_string(),
+            "polymorphic_type" => cruet::to_pascal_case(self.name.trim_end_matches("_type")),
             "text" => "MyText".into(),
             "integer" => "1".into(),
             "float" | "decimal" => "9.99".into(),
@@ -291,8 +319,7 @@ fn model(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
     let struct_fields: String = fields
         .iter()
         .map(|f| {
-            let assoc = if f.is_reference() { format!("    #[belongs_to({})]\n", cruet::to_pascal_case(&f.name)) } else { String::new() };
-            format!("{assoc}    pub {}: {},\n", f.column(), f.rust_type())
+            format!("{}    pub {}: {},\n", f.belongs_to_attribute(), f.column(), f.rust_type())
         })
         .collect();
     create_file(root, &format!("app/models/{}.rs", n.singular), &n.fill(t::MODEL).replace("__FIELDS__", &struct_fields))?;
@@ -373,9 +400,18 @@ fn migration(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
         b.push_str("        t.timestamps();\n    });\n");
         b
     } else if let Some((_, table)) = snake.strip_prefix("add_").and_then(|s| s.rsplit_once("_to_")) {
-        fields.iter().map(|f| format!("    m.add_column({table:?}, {:?}, {:?});\n", f.column(), f.kind)).collect()
+        let mut body: String = fields.iter().map(|f| format!("    m.add_column({table:?}, {:?}, {:?});\n", f.column(), f.column_kind())).collect();
+        for f in fields.iter().filter(|f| f.kind == "polymorphic") {
+            body.push_str(&format!("    m.add_index({table:?}, &[\"{0}_type\", \"{0}_id\"], false);\n", f.name));
+        }
+        body
     } else if let Some((_, table)) = snake.strip_prefix("remove_").and_then(|s| s.rsplit_once("_from_")) {
-        fields.iter().map(|f| format!("    m.remove_column({table:?}, {:?}, Some({:?}));\n", f.column(), f.kind)).collect()
+        let mut body = String::new();
+        for f in fields.iter().filter(|f| f.kind == "polymorphic") {
+            body.push_str(&format!("    m.remove_index({table:?}, &[\"{0}_type\", \"{0}_id\"]);\n", f.name));
+        }
+        body.extend(fields.iter().map(|f| format!("    m.remove_column({table:?}, {:?}, Some({:?}));\n", f.column(), f.column_kind())));
+        body
     } else {
         "    // m.add_column(\"posts\", \"published\", \"boolean\");\n".to_string()
     };

@@ -21,6 +21,10 @@ pub enum AssociationKind {
     HasMany { foreign_key: &'static str },
     /// `has_one :profile` (foreign key on the target)
     HasOne { foreign_key: &'static str },
+    /// `has_many :comments, as: :commentable` (id and type columns on the target)
+    HasManyAs { foreign_key: &'static str, type_column: &'static str, type_name: &'static str },
+    /// `has_one :image, as: :imageable`
+    HasOneAs { foreign_key: &'static str, type_column: &'static str, type_name: &'static str },
     /// `belongs_to :post` (foreign key on the owner)
     BelongsTo { foreign_key: &'static str },
     /// `has_many :tags, through: :taggings`
@@ -94,6 +98,18 @@ where
                 let join = format!("INNER JOIN \"{table}\" ON \"{}\".\"id\" = \"{table}\".\"{target_key}\"", T::TABLE);
                 let mut map = grouped(Relation::<T>::new().joins(&join).where_in_expr(&column, &ids).load_pairs(&column)?);
                 ids.iter().map(|id| many_slot(map.remove(id).unwrap_or_default())).collect()
+            }
+            AssociationKind::HasManyAs { foreign_key, type_column, type_name } => {
+                let column = format!("\"{}\".\"{foreign_key}\"", T::TABLE);
+                let of_type = format!("\"{}\".\"{type_column}\" = ?", T::TABLE);
+                let mut map = grouped(Relation::<T>::new().where_(&of_type, &[&type_name]).where_in_expr(&column, &ids).load_pairs(&column)?);
+                ids.iter().map(|id| many_slot(map.remove(id).unwrap_or_default())).collect()
+            }
+            AssociationKind::HasOneAs { foreign_key, type_column, type_name } => {
+                let column = format!("\"{}\".\"{foreign_key}\"", T::TABLE);
+                let of_type = format!("\"{}\".\"{type_column}\" = ?", T::TABLE);
+                let mut map = grouped(Relation::<T>::new().where_(&of_type, &[&type_name]).where_in_expr(&column, &ids).load_pairs(&column)?);
+                ids.iter().map(|id| one_slot(map.remove(id).and_then(|v| v.into_iter().next()))).collect()
             }
             AssociationKind::HasOne { foreign_key } => {
                 let column = format!("\"{}\".\"{foreign_key}\"", T::TABLE);

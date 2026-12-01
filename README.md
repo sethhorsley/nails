@@ -25,6 +25,10 @@ controller and model code, no `.await`.
 | `belongs_to :post`                     | `#[belongs_to(Post)] pub post_id: i64`             |
 | `has_one :profile, dependent: :destroy` | `#[has_one(Profile, dependent = destroy)]` → `profile()`, `create_profile` |
 | `has_many :tags, through: :taggings`   | `#[has_many(Tag, through = Tagging)]` → `post.tags()` |
+| `belongs_to :commentable, polymorphic: true` | `#[belongs_to(polymorphic)] commentable_id` + `commentable_type: String` → `comment.commentable::<Post>()?` (`None` for another type), `set_commentable(&post)` |
+| `has_many :comments, as: :commentable` | `#[has_many(Comment, as = commentable)]` (also `has_one`, `dependent = destroy`, `includes`) |
+| `g model Comment commentable:references{polymorphic}` | same; `t.references_polymorphic("commentable")` in the migration |
+| fixtures: `commentable: one (Post)`    | same                                               |
 | `Post.includes(:comments, :user)`      | `Post::query().includes(Post::COMMENTS).includes(Post::USER).load_included()?` |
 | `post.comments` (preloaded)            | `post.many(Post::COMMENTS)`; `{{ post.comments }}` in templates |
 | `Post.where(id: [1, 2])`, `joins(...)` | `.where_in("id", &[1, 2])`, `.joins("INNER JOIN ...")` |
@@ -79,6 +83,7 @@ controller and model code, no `.await`.
 
 ## Not built yet
 
-Polymorphic associations, `<<` on through associations, Action Cable,
+`<<` on through associations, `includes` on a polymorphic belongs_to,
+removing a reference column (SQLite needs a table rebuild), Action Cable,
 Active Storage, a stateful console, Postgres/MySQL,
 and Kamal deploys.
