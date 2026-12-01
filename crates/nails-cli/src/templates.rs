@@ -166,6 +166,10 @@ import "@hotwired/turbo"
 pub mod scaffold {
     pub const MODEL: &str = r##"use nails::prelude::*;
 
+// Every model is in scope, like Rails autoloading.
+#[allow(unused_imports)]
+use super::*;
+
 #[derive(Model, Debug, Clone, Default)]
 pub struct __CLASS__ {
     pub id: i64,

@@ -14,7 +14,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if root.join("Cargo.toml").exists() {
         return Err(format!("Can't initialize a new Nails application within the directory of another, please change to a non-Nails directory first.\n({path} already has a Cargo.toml)"));
     }
-    let name = cruet::to_snake_case(root.file_name().and_then(|n| n.to_str()).ok_or("invalid app path")?);
+    let dir = root.file_name().and_then(|n| n.to_str()).ok_or("invalid app path")?;
+    let name: String = dir.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
     let title = cruet::to_class_case(&name);
     let nails = framework_path();
 

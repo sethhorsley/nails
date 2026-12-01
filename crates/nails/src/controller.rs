@@ -16,7 +16,20 @@ use crate::session::Session;
 
 /// The seven RESTful actions `resources` routes to. Any action you don't
 /// define responds with `AbstractController::ActionNotFound` (404).
+///
+/// `before_action` and `after_action` run around every action routed through
+/// `resources` or a `r.controller::<C>(|r| ...)` block. Check
+/// `c.action_in(&[...])` for Rails' `only:`.
 pub trait Controller: 'static {
+    /// Return `Ok(Some(response))` to halt, like redirecting in a Rails
+    /// `before_action`.
+    fn before_action(_c: &mut Ctx) -> Result<Option<Response>> {
+        Ok(None)
+    }
+    fn after_action(_c: &mut Ctx, response: Response) -> Result<Response> {
+        Ok(response)
+    }
+
     fn index(c: &mut Ctx) -> Result<Response> {
         missing(c)
     }
@@ -38,6 +51,16 @@ pub trait Controller: 'static {
     fn destroy(c: &mut Ctx) -> Result<Response> {
         missing(c)
     }
+}
+
+/// Runs an action with its controller's filters.
+pub fn run_action<C: Controller>(c: &mut Ctx, action: &dyn Fn(&mut Ctx) -> Result<Response>) -> Result<Response> {
+    if let Some(halted) = C::before_action(c)? {
+        c.log_lines.push("Filter chain halted as before_action rendered or redirected".into());
+        return Ok(halted);
+    }
+    let response = action(c)?;
+    C::after_action(c, response)
 }
 
 fn missing(c: &Ctx) -> Result<Response> {
@@ -121,6 +144,11 @@ pub struct Ctx {
 impl Ctx {
     pub fn params(&self) -> &Params {
         &self.params
+    }
+
+    /// `only: [:edit, :update]` for filters: `c.action_in(&["edit", "update"])`.
+    pub fn action_in(&self, actions: &[&str]) -> bool {
+        actions.contains(&self.action_name.as_str())
     }
 
     pub fn env(&self) -> &str {

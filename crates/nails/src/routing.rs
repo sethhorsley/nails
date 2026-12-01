@@ -4,10 +4,11 @@
 use std::any::type_name;
 use std::sync::Arc;
 
-use crate::controller::{Controller, Ctx, Response};
+use crate::controller::{Controller, Ctx, Response, run_action};
 use crate::error::Result;
 
 pub type Handler = Arc<dyn Fn(&mut Ctx) -> Result<Response> + Send + Sync>;
+type Filter = Arc<dyn Fn(&mut Ctx, &dyn Fn(&mut Ctx) -> Result<Response>) -> Result<Response> + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Segment {
@@ -110,6 +111,7 @@ fn controller_dir(class: &str) -> String {
 #[derive(Default, Clone)]
 pub struct Routes {
     pub(crate) routes: Vec<Route>,
+    filter: Option<Filter>,
 }
 
 impl Routes {
@@ -118,6 +120,10 @@ impl Routes {
     }
 
     fn add(&mut self, verb: &'static str, pattern: &str, class: String, action: String, name: Option<String>, handler: Handler) -> &mut Route {
+        let handler: Handler = match self.filter.clone() {
+            Some(filter) => Arc::new(move |c: &mut Ctx| filter(c, &*handler)),
+            None => handler,
+        };
         let pattern = if pattern.starts_with('/') { pattern.to_string() } else { format!("/{pattern}") };
         self.routes.push(Route {
             verb,
@@ -189,6 +195,14 @@ impl Routes {
         self.add("GET", "/", class, action, Some("root".into()), Arc::new(handler))
     }
 
+    /// Routes drawn inside run `C`'s `before_action`/`after_action`:
+    /// `r.controller::<PagesController>(|r| { r.get("/about", PagesController::about); })`
+    pub fn controller<C: Controller>(&mut self, draw: impl FnOnce(&mut Routes)) {
+        let previous = self.filter.replace(Arc::new(|c: &mut Ctx, action: &dyn Fn(&mut Ctx) -> Result<Response>| run_action::<C>(c, action)));
+        draw(self);
+        self.filter = previous;
+    }
+
     /// `resources :posts`: the seven RESTful routes.
     pub fn resources<C: Controller>(&mut self, name: &str) {
         self.resources_only::<C>(name, &["index", "create", "new", "edit", "show", "update", "destroy"]);
@@ -196,6 +210,10 @@ impl Routes {
 
     /// `resources :posts, only: [:index, :show]`
     pub fn resources_only<C: Controller>(&mut self, name: &str, only: &[&str]) {
+        self.controller::<C>(|r| r.add_resources::<C>(name, only));
+    }
+
+    fn add_resources<C: Controller>(&mut self, name: &str, only: &[&str]) {
         let class = type_name::<C>().rsplit("::").next().unwrap_or("").to_string();
         let singular = cruet::to_singular(name);
         let base = format!("/{name}");

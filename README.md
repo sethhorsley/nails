@@ -21,6 +21,12 @@ controller and model code, no `.await`.
 | `Post.find(params.expect(:id))`        | `Post::find(c.params().id()?)`                     |
 | `params.expect(post: [:title])`        | `c.params().expect("post", &["title"])`            |
 | `Post.where(title: "x").order(...)`    | `Post::where_eq("title", "x").order("...").load()` |
+| `has_many :comments, dependent: :destroy` | `#[has_many(Comment, dependent = destroy)]` on the struct |
+| `belongs_to :post`                     | `#[belongs_to(Post)] pub post_id: i64`             |
+| `post.comments.create(params)`         | `post.comments().create(&params)?`                 |
+| `before_save :set_slug`                | `#[nails(callbacks)]` + `impl Callbacks { fn before_save }` |
+| `before_action :authenticate, only: [:edit]` | `fn before_action(c)` + `c.action_in(&["edit"])` |
+| `ActiveRecord::Base.transaction { }`   | `nails::transaction(\|\| { ... })` (nests via savepoints) |
 | `resources :posts`                     | `r.resources::<PostsController>("posts")`          |
 | `root "posts#index"`                   | `r.root(PostsController::index)`                   |
 | `redirect_to @post, notice: "..."`     | `c.flash("notice", "..."); c.redirect_to(c.path_for("post", &post))` |
@@ -38,7 +44,6 @@ controller and model code, no `.await`.
 
 ## Not built yet
 
-Associations (`has_many`/`belongs_to` helpers), callbacks and `before_action`,
-JSON/jbuilder responses, Action Mailer, Active Job / Solid Queue, Action Cable,
+`has_one`, `has_many :through`, eager loading (`includes`), JSON/jbuilder responses, Action Mailer, Active Job / Solid Queue, Action Cable,
 Active Storage, encrypted credentials, the console, code reloading, Postgres/MySQL,
 system tests, and Kamal deploys. Session cookies are signed, not encrypted.

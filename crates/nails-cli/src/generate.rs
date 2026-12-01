@@ -190,7 +190,13 @@ fn model(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
     body.push_str("        t.timestamps();\n    });\n");
     write_migration(root, &format!("create_{}", n.plural), &body)?;
 
-    let struct_fields: String = fields.iter().map(|f| format!("    pub {}: {},\n", f.column(), f.rust_type())).collect();
+    let struct_fields: String = fields
+        .iter()
+        .map(|f| {
+            let assoc = if f.is_reference() { format!("    #[belongs_to({})]\n", cruet::to_pascal_case(&f.name)) } else { String::new() };
+            format!("{assoc}    pub {}: {},\n", f.column(), f.rust_type())
+        })
+        .collect();
     create_file(root, &format!("app/models/{}.rs", n.singular), &n.fill(t::MODEL).replace("__FIELDS__", &struct_fields))?;
     append_line(root, "app/models/mod.rs", &format!("pub mod {};", n.singular))?;
     append_line(root, "app/models/mod.rs", &format!("pub use {}::{};", n.singular, n.class))
