@@ -36,6 +36,8 @@ pub trait Controller: 'static {
     fn show(c: &mut Ctx) -> Result<Response> {
         missing(c)
     }
+    // Named after the Rails action, not a constructor.
+    #[allow(clippy::new_ret_no_self)]
     fn new(c: &mut Ctx) -> Result<Response> {
         missing(c)
     }

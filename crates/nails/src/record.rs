@@ -559,7 +559,7 @@ impl<M: Model> Relation<M> {
         if self.wheres.is_empty() { String::new() } else { format!(" WHERE {}", self.wheres.join(" AND ")) }
     }
 
-    fn from_sql(&self) -> String {
+    fn sql_from(&self) -> String {
         let joins: String = self.joins.iter().map(|j| format!(" {j}")).collect();
         format!(" FROM \"{}\"{joins}{}", M::TABLE, self.where_sql())
     }
@@ -569,7 +569,7 @@ impl<M: Model> Relation<M> {
     }
 
     fn select_sql(&self, select: &str) -> String {
-        let mut sql = format!("SELECT {select}{}", self.from_sql());
+        let mut sql = format!("SELECT {select}{}", self.sql_from());
         if let Some(o) = &self.order {
             sql.push_str(&format!(" ORDER BY {o}"));
         }
@@ -638,7 +638,7 @@ impl<M: Model> Relation<M> {
     }
 
     pub fn count(self) -> Result<i64> {
-        let sql = format!("SELECT COUNT(*){}", self.from_sql());
+        let sql = format!("SELECT COUNT(*){}", self.sql_from());
         let started = Instant::now();
         let values: Vec<Value> = self.binds.iter().map(|(_, v)| v.clone()).collect();
         let n = with_connection(|c| c.query_row(&sql, &values))?;

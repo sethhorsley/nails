@@ -137,8 +137,10 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         for attr in f.attrs.iter().filter(|a| a.path().is_ident("belongs_to")) {
             let mut assoc: Option<BelongsTo> = None;
             attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("optional") && assoc.is_some() {
-                    assoc.as_mut().unwrap().optional = true;
+                if meta.path.is_ident("optional")
+                    && let Some(assoc) = assoc.as_mut()
+                {
+                    assoc.optional = true;
                 } else if meta.path.is_ident("polymorphic") && assoc.is_none() {
                     assoc = Some(BelongsTo { model: None, field: f.ident.clone().unwrap(), optional: false });
                 } else if assoc.is_none() {

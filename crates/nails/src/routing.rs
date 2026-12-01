@@ -90,7 +90,7 @@ fn parse_pattern(pattern: &str) -> Vec<Segment> {
 fn names_for<F>() -> (String, String) {
     let full = type_name::<F>();
     // `<blog::app::PostsController as nails::Controller>::index` or `blog::app::pages::home`
-    let cleaned = full.replace('<', "").replace('>', "");
+    let cleaned = full.replace(['<', '>'], "");
     let cleaned = cleaned.split(" as ").next().map(|s| s.to_string()).unwrap_or_default();
     let action = full.rsplit("::").next().unwrap_or("call").to_string();
     let segments: Vec<&str> = cleaned.split("::").collect();
