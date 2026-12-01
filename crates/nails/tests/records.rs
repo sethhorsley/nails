@@ -88,6 +88,15 @@ impl Validations for Account {}
 
 #[nails::model]
 #[derive(Debug, Clone, Default)]
+pub struct Product {
+    pub id: i64,
+    pub price: Decimal,
+}
+
+impl Validations for Product {}
+
+#[nails::model]
+#[derive(Debug, Clone, Default)]
 #[nails(callbacks, enum(status = ["draft", "published"]))]
 pub struct Article {
     pub id: i64,
@@ -111,6 +120,9 @@ fn create_posts(m: &mut Schema) {
         t.string("title");
         t.string("slug");
         t.timestamps();
+    });
+    m.create_table("products", |t| {
+        t.decimal("price").precision(10).scale(2);
     });
 }
 
@@ -214,6 +226,20 @@ fn active_record() {
     first.with_lock(|a| a.update(&params(&[("balance", "25")]))).unwrap();
     assert_eq!(first.lock_version, 2);
     first.destroy().unwrap();
+
+    // decimal columns are exact: 0.1 + 0.2 comes back as 0.3
+    let schema = with_connection(|c| c.query_row::<String>("SELECT sql FROM sqlite_master WHERE name = 'products'", &[])).unwrap();
+    assert!(schema.contains("\"price\" decimal(10,2)"), "{schema}");
+    let mut product = Product::create(&params(&[("price", "0.1")])).unwrap();
+    product.price += "0.2".parse::<Decimal>().unwrap();
+    product.save().unwrap();
+    assert_eq!(product.reload().unwrap().price.to_string(), "0.3");
+    assert_eq!(serde_json::to_value(&product).unwrap()["price"], "0.3");
+    assert_eq!(Product::query().sum::<Decimal>("price").unwrap().to_string(), "0.3");
+    match Product::create(&params(&[("price", "9.99 USD")])) {
+        Err(Error::RecordInvalid(e)) => assert_eq!(e.full_messages(), vec!["Price is not a number"]),
+        other => panic!("expected RecordInvalid, got {other:?}"),
+    }
 
     // constraint violations come back typed, like RecordNotUnique / InvalidForeignKey
     with_connection(|c| c.execute("CREATE UNIQUE INDEX index_events_on_seats ON events (seats)", &[])).unwrap();
@@ -385,6 +411,9 @@ fn validations() {
     errors.validates_numericality_of("age", &Some(18_i64), Numericality { only_integer: true, greater_than_or_equal_to: Some(18.0), ..Default::default() });
     errors.add("age", "is not a number");
     assert_eq!(errors.on("age"), vec!["is not a number", "must be an integer", "must be greater than 0", "must be less than or equal to -1"]);
+    errors.validates_numericality_of("price", &Decimal::new(999, 2), Numericality { greater_than: Some(10.0), ..Default::default() });
+    errors.validates_numericality_of("price", &Decimal::new(1000, 2), Numericality { only_integer: true, ..Default::default() });
+    assert_eq!(errors.on("price"), vec!["must be greater than 10"]);
 
     let mut errors = Errors::default();
     let starts_at = DateTime::default();

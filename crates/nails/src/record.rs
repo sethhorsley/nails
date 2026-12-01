@@ -208,6 +208,7 @@ fn show_value(v: &Value) -> String {
         Value::Null => "nil".into(),
         Value::Integer(i) => i.to_string(),
         Value::Real(f) => f.to_string(),
+        Value::Decimal(d) => d.to_string(),
         Value::Text(s) if s.len() > 50 => format!("{:?}", format!("{}...", &s[..s.floor_char_boundary(50)])),
         Value::Text(s) => format!("{s:?}"),
         Value::Blob(b) => format!("<{} bytes of binary data>", b.len()),
@@ -1471,11 +1472,12 @@ impl<M: Model> Grouped<M> {
 }
 
 /// Reads an aggregate. Postgres returns SUM and AVG of integers as NUMERIC,
-/// which arrives as a float, so a whole one also reads as an integer.
+/// which arrives as a decimal, so a whole one also reads as an integer.
 fn aggregate_value<T: FromValue>(value: Value) -> Result<T> {
     T::from_value(&value)
         .or_else(|e| match value {
             Value::Real(f) if f.fract() == 0.0 => T::from_value(&Value::Integer(f as i64)),
+            Value::Decimal(d) if d.fract().is_zero() => T::from_value(&Value::Integer(i64::try_from(d).map_err(|_| e)?)),
             _ => Err(e),
         })
         .map_err(Error::Database)
@@ -1844,6 +1846,16 @@ impl Numeric for f64 {
 
     fn is_integer(&self) -> bool {
         self.fract() == 0.0
+    }
+}
+
+impl Numeric for rust_decimal::Decimal {
+    fn to_number(&self) -> Option<f64> {
+        f64::try_from(*self).ok()
+    }
+
+    fn is_integer(&self) -> bool {
+        self.fract().is_zero()
     }
 }
 
