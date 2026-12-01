@@ -56,6 +56,10 @@ controller and model code, no `.await`.
 | `bin/rails generate script backfill`   | `nails g script backfill` → `nails runner script/backfill.rs` |
 | `bin/rails console`                    | `nails console` (one expression per line, no saved variables) |
 | `bin/rails dbconsole`                  | `nails dbconsole` (sqlite3)                        |
+| `config/credentials.yml.enc` + `master.key` | same files (AES-128-GCM; YAML payload, not Rails-interchangeable) |
+| `bin/rails credentials:edit -e production` | `nails credentials:edit -e production`         |
+| `Rails.application.credentials.dig(:aws, :key)` | `nails::credentials().get("aws.key")`     |
+| `cookies.signed[:user_id]`, `cookies.encrypted[:token]` | `c.cookies.signed("user_id")`, `c.cookies.encrypted("token")` |
 | `app/views/posts/index.html.erb`       | `app/views/posts/index.html.jinja`                 |
 | `<%= yield %>` / `content_for :title`  | `{{ yield }}` / `{{ content_for("title", "...") }}` |
 | `link_to`, `button_to`, `form_with`    | same names, Jinja call syntax                      |
@@ -70,5 +74,5 @@ controller and model code, no `.await`.
 ## Not built yet
 
 Polymorphic associations, `<<` on through associations, Action Cable,
-Active Storage, encrypted credentials, a stateful console, Postgres/MySQL,
-system tests (browser), `assert_select`, and Kamal deploys. Session cookies are signed, not encrypted.
+Active Storage, a stateful console, Postgres/MySQL,
+system tests (browser), `assert_select`, and Kamal deploys.

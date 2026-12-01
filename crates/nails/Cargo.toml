@@ -4,15 +4,18 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+aes-gcm = "0.10"
 axum = "0.8.9"
 base64 = "0.22"
 chrono = { version = "0.4.45", features = ["serde"] }
 cruet = "1.0.0"
 form_urlencoded = "1.2.3"
+hex = "0.4"
 hmac = "0.12"
 lettre = { version = "0.11.24", default-features = false, features = ["builder", "smtp-transport", "rustls-tls"] }
 minijinja = { version = "2", features = ["loader", "json"] }
 nails-macros = { version = "0.1.0", path = "../nails-macros" }
+pbkdf2 = "0.12"
 rand = "0.8"
 rusqlite = { version = "0.43.0", features = ["bundled", "chrono"] }
 serde = { version = "1.0.229", features = ["derive"] }

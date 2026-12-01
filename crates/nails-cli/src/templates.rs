@@ -31,6 +31,8 @@ A [Nails](https://github.com/) __VERSION__ application.
 "##;
 
     pub const GITIGNORE: &str = r##"/target
+/config/master.key
+/config/credentials/*.key
 /log/*
 !/log/.keep
 /tmp/*

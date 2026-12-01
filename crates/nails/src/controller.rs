@@ -133,6 +133,8 @@ pub struct Ctx {
     pub request: Request,
     pub(crate) params: Params,
     pub session: Session,
+    /// `cookies`, with `signed`/`encrypted` variants.
+    pub cookies: crate::cookies::Cookies,
     /// Flash messages that arrived with this request (`flash[:notice]`).
     pub(crate) flash_now: BTreeMap<String, String>,
     /// Flash messages to show on the next request.

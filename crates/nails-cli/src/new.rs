@@ -70,6 +70,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         create_file(&root, &format!("public/{code}.html"), &page)?;
     }
 
+    crate::credentials::init(&root, None)?;
+
     if !root.join(".git").exists() {
         let ok = Command::new("git").args(["init", "-q"]).current_dir(&root).status().is_ok_and(|s| s.success());
         if ok {

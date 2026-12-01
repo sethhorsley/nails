@@ -12,6 +12,8 @@
 pub mod app;
 pub mod assoc;
 pub mod controller;
+pub mod cookies;
+pub mod credentials;
 pub mod error;
 pub mod jobs;
 pub mod mailer;
@@ -26,6 +28,7 @@ pub mod view;
 pub use app::Application;
 pub use assoc::{Association, AssociationKind, Loaded};
 pub use controller::{Controller, Ctx, Request, Response};
+pub use credentials::credentials;
 pub use error::{Error, Result};
 pub use jobs::{Job, Jobs};
 pub use mailer::Mail;

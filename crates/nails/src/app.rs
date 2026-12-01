@@ -27,13 +27,19 @@ pub struct AppState {
     pub api_only: bool,
     /// `default_url_options[:host]` for mailers: `APP_HOST`, else `localhost:3000`.
     pub default_host: String,
-    secret: Vec<u8>,
+    /// Derived from `secret_key_base`, like Rails' key generator.
+    cookie_encryption_key: [u8; 32],
+    cookie_signing_key: [u8; 32],
 }
 
 impl AppState {
-    fn session_key(&self) -> String {
+    fn session_cookie_name(&self) -> String {
         format!("_{}_session", self.name)
     }
+}
+
+fn cookie_keys(secret: &[u8]) -> ([u8; 32], [u8; 32]) {
+    (crate::credentials::derive_key(secret, "authenticated encrypted cookie"), crate::credentials::derive_key(secret, "signed cookie"))
 }
 
 static CURRENT: OnceLock<Arc<AppState>> = OnceLock::new();
@@ -107,7 +113,8 @@ impl Application {
         crate::jobs::install(jobs);
         let state = Arc::new(AppState {
             name: self.name.clone(),
-            secret: b"test-secret".to_vec(),
+            cookie_encryption_key: cookie_keys(b"test-secret").0,
+            cookie_signing_key: cookie_keys(b"test-secret").1,
             root,
             env: "test".into(),
             routes: self.routes,
@@ -131,9 +138,12 @@ impl Application {
         }
         crate::jobs::install(jobs);
 
+        let secret = if serving { secret_key_base(&root, &env) } else { vec![] };
+        let (cookie_encryption_key, cookie_signing_key) = cookie_keys(&secret);
         let state = Arc::new(AppState {
             name: self.name.clone(),
-            secret: if serving { secret_key_base(&root, &env) } else { vec![] },
+            cookie_encryption_key,
+            cookie_signing_key,
             root,
             env,
             routes: std::mem::take(&mut self.routes),
@@ -257,14 +267,21 @@ fn step_arg(args: &[String]) -> usize {
         .unwrap_or(1)
 }
 
-/// `SECRET_KEY_BASE`, or `tmp/local_secret.txt` in development, like Rails.
+/// Rails' lookup: `SECRET_KEY_BASE`, then `tmp/local_secret.txt` in
+/// development and test, then `secret_key_base` from the credentials.
 fn secret_key_base(root: &Path, env: &str) -> Vec<u8> {
     if let Ok(s) = std::env::var("SECRET_KEY_BASE") {
         return s.into_bytes();
     }
-    if env == "production" {
-        eprintln!("Missing `SECRET_KEY_BASE` for 'production' environment");
-        std::process::exit(1);
+    if env != "development" && env != "test" {
+        let from_credentials = crate::credentials::read(root, env).ok().flatten().and_then(|y| crate::credentials::Credentials::parse(&y).ok()).and_then(|c| c.secret_key_base());
+        return match from_credentials {
+            Some(s) => s.into_bytes(),
+            None => {
+                eprintln!("Missing `secret_key_base` for '{env}' environment, set this string with `nails credentials:edit`");
+                std::process::exit(1);
+            }
+        };
     }
     let path = root.join("tmp/local_secret.txt");
     if let Ok(s) = std::fs::read_to_string(&path) {
@@ -430,7 +447,8 @@ pub(crate) fn dispatch(app: Arc<AppState>, request: Request, body: Vec<u8>) -> R
         }
     }
 
-    let mut session = if app.api_only { Session::default() } else { Session::load(request.header("cookie"), &app.session_key(), &app.secret) };
+    let mut session = if app.api_only { Session::default() } else { Session::load(request.header("cookie"), &app.session_cookie_name(), &app.cookie_encryption_key) };
+    let cookies = crate::cookies::Cookies::new(request.header("cookie"), app.cookie_signing_key, app.cookie_encryption_key);
     let flash_now: BTreeMap<String, String> = session.remove("_flash").and_then(|f| serde_json::from_str(&f).ok()).unwrap_or_default();
 
     let accepts = if format == "json" {
@@ -449,6 +467,7 @@ pub(crate) fn dispatch(app: Arc<AppState>, request: Request, body: Vec<u8>) -> R
         request,
         params,
         session,
+        cookies,
         flash_now,
         flash_next: BTreeMap::new(),
         controller_name: route.controller.clone(),
@@ -484,7 +503,10 @@ pub(crate) fn dispatch(app: Arc<AppState>, request: Request, body: Vec<u8>) -> R
         ctx.session.insert("_flash", json);
     }
     if !app.api_only && ctx.session.changed() {
-        response.headers.push(("set-cookie".into(), ctx.session.to_cookie(&app.session_key(), &app.secret)));
+        response.headers.push(("set-cookie".into(), ctx.session.to_cookie(&app.session_cookie_name(), &app.cookie_encryption_key)));
+    }
+    for cookie in std::mem::take(&mut ctx.cookies.outgoing) {
+        response.headers.push(("set-cookie".into(), cookie));
     }
 
     crate::log(format!("Completed {} {} in {}ms", response.status, status_text(response.status), started.elapsed().as_millis()));

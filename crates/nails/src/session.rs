@@ -1,6 +1,6 @@
-//! Cookie store sessions, signed with `secret_key_base` (HMAC-SHA256).
-//! Rails also encrypts the cookie; Nails only signs it for now, so don't put
-//! secrets in the session.
+//! Cookie store sessions, encrypted and authenticated with AES-256-GCM under
+//! a key derived from `secret_key_base` (Rails' "authenticated encrypted
+//! cookie" scheme), so clients can neither read nor forge them.
 
 use std::collections::BTreeMap;
 
@@ -62,38 +62,28 @@ impl Session {
         }
     }
 
-    pub(crate) fn load(cookie_header: Option<&str>, name: &str, secret: &[u8]) -> Self {
-        let raw = cookie_header.into_iter().flat_map(|h| h.split(';')).find_map(|pair| {
-            let (k, v) = pair.trim().split_once('=')?;
-            (k == name).then(|| v.to_string())
-        });
-        let data = raw
-            .and_then(|raw| {
-                let (payload, sig) = raw.split_once("--")?;
-                let expected = sign(payload, secret);
-                if !constant_time_eq(expected.as_bytes(), sig.as_bytes()) {
-                    return None;
-                }
-                serde_json::from_slice(&B64.decode(payload).ok()?).ok()
-            })
+    pub(crate) fn load(cookie_header: Option<&str>, name: &str, key: &[u8; 32]) -> Self {
+        let data = crate::cookies::parse(cookie_header)
+            .remove(name)
+            .and_then(|raw| crate::credentials::decrypt_256(&raw, key))
+            .and_then(|plain| serde_json::from_slice(&plain).ok())
             .unwrap_or_default();
         Self { data, changed: false }
     }
 
-    pub(crate) fn to_cookie(&self, name: &str, secret: &[u8]) -> String {
-        let payload = B64.encode(serde_json::to_vec(&self.data).unwrap_or_default());
-        let sig = sign(&payload, secret);
-        format!("{name}={payload}--{sig}; path=/; httponly; samesite=lax")
+    pub(crate) fn to_cookie(&self, name: &str, key: &[u8; 32]) -> String {
+        let sealed = crate::credentials::encrypt_256(&serde_json::to_vec(&self.data).unwrap_or_default(), key);
+        format!("{name}={}; path=/; httponly; samesite=lax", crate::cookies::escape(&sealed))
     }
 }
 
-fn sign(payload: &str, secret: &[u8]) -> String {
+pub(crate) fn sign(payload: &str, secret: &[u8]) -> String {
     let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
     mac.update(payload.as_bytes());
     B64.encode(mac.finalize().into_bytes())
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -105,11 +95,13 @@ mod tests {
     fn round_trip_and_tamper() {
         let mut s = Session::default();
         s.insert("user_id", "4");
-        let cookie = s.to_cookie("_app_session", b"secret");
+        let key = [1u8; 32];
+        let cookie = s.to_cookie("_app_session", &key);
         let value = cookie.split(';').next().unwrap();
-        let loaded = Session::load(Some(value), "_app_session", b"secret");
+        assert!(!value.contains("user_id"), "session contents are encrypted");
+        let loaded = Session::load(Some(value), "_app_session", &key);
         assert_eq!(loaded.get("user_id"), Some("4"));
-        let wrong_key = Session::load(Some(value), "_app_session", b"other");
+        let wrong_key = Session::load(Some(value), "_app_session", &[2u8; 32]);
         assert_eq!(wrong_key.get("user_id"), None);
     }
 }

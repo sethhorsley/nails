@@ -1,6 +1,7 @@
 //! The `nails` command: `nails new`, `nails generate`, and everything else
 //! forwarded to the app binary (`cargo run -- <command>`), like `bin/rails`.
 
+mod credentials;
 mod dev;
 mod generate;
 mod new;
@@ -22,6 +23,8 @@ Inside an application:
   nails console                    (c)       Evaluate Rust expressions against the app
   nails runner 'CODE' | script/X.rs  (r)     Run code or a script with the app booted
   nails dbconsole                  (db)      Open sqlite3 on the database
+  nails credentials:edit [-e ENV]            Edit encrypted credentials in $EDITOR
+  nails credentials:show [-e ENV]            Print the decrypted credentials
   nails db:migrate                           Run pending migrations
   nails db:rollback [STEP=n]                 Revert the last migration(s)
   nails db:migrate:status                    Show migration status
@@ -59,6 +62,8 @@ fn main() {
             }
             dev::server(&root, &args)
         }),
+        "credentials:edit" => app_root().and_then(|root| credentials::edit(&root, rest)),
+        "credentials:show" => app_root().and_then(|root| credentials::show(&root, rest)),
         "console" | "c" => app_root().and_then(|root| runner::console(&root)),
         "runner" | "r" => app_root().and_then(|root| runner::runner(&root, rest)),
         "dbconsole" | "db" => app_root().and_then(|root| runner::dbconsole(&root)),
