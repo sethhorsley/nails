@@ -1128,67 +1128,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nails"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "axum",
- "base64 0.23.1",
- "bcrypt",
- "bytes",
- "chrono",
- "cruet",
- "form_urlencoded",
- "futures-util",
- "hashlink",
- "hex",
- "hmac",
- "http-body-util",
- "lettre",
- "mime_guess",
- "minijinja",
- "nails-macros",
- "pbkdf2",
- "percent-encoding",
- "postgres",
- "rand 0.10.4",
- "rusqlite",
- "rust_decimal",
- "rustls",
- "scraper",
- "serde",
- "serde_json",
- "serde_yaml",
- "sha2",
- "tempfile",
- "tokio",
- "tokio-postgres-rustls",
- "tokio-tungstenite",
- "tower",
- "tower-http",
- "webpki-roots",
-]
-
-[[package]]
-name = "nails-cli"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "cruet",
- "nails",
-]
-
-[[package]]
-name = "nails-macros"
-version = "0.1.0"
-dependencies = [
- "cruet",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1609,6 +1548,67 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rrails"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "axum",
+ "base64 0.23.1",
+ "bcrypt",
+ "bytes",
+ "chrono",
+ "cruet",
+ "form_urlencoded",
+ "futures-util",
+ "hashlink",
+ "hex",
+ "hmac",
+ "http-body-util",
+ "lettre",
+ "mime_guess",
+ "minijinja",
+ "pbkdf2",
+ "percent-encoding",
+ "postgres",
+ "rand 0.10.4",
+ "rrails-macros",
+ "rusqlite",
+ "rust_decimal",
+ "rustls",
+ "scraper",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-postgres-rustls",
+ "tokio-tungstenite",
+ "tower",
+ "tower-http",
+ "webpki-roots",
+]
+
+[[package]]
+name = "rrails-cli"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "cruet",
+ "rrails",
+]
+
+[[package]]
+name = "rrails-macros"
+version = "0.1.0"
+dependencies = [
+ "cruet",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]

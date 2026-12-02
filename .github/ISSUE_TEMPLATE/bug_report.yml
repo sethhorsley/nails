@@ -1,5 +1,5 @@
 name: Bug report
-description: Something in Nails doesn't work, or works differently from Rails.
+description: Something in RRails doesn't work, or works differently from Rails.
 labels: [bug]
 body:
   - type: textarea
@@ -13,10 +13,10 @@ body:
     id: steps
     attributes:
       label: Steps to reproduce
-      description: Ideally starting from `nails new`. Include the generator commands and any code you changed.
+      description: Ideally starting from `rrails new`. Include the generator commands and any code you changed.
       placeholder: |
-        nails new blog && cd blog
-        nails g scaffold Post title:string
+        rrails new blog && cd blog
+        rrails g scaffold Post title:string
         ...
     validations:
       required: true
@@ -28,8 +28,8 @@ body:
   - type: input
     id: version
     attributes:
-      label: Nails commit
-      description: Output of `git rev-parse --short HEAD` in your Nails checkout.
+      label: RRails commit
+      description: Output of `git rev-parse --short HEAD` in your RRails checkout.
     validations:
       required: true
   - type: dropdown

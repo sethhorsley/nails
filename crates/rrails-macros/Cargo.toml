@@ -1,0 +1,18 @@
+[package]
+name = "rrails-macros"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The #[rrails::model] macro for RRails"
+keywords = ["derive", "orm", "rails"]
+categories = ["development-tools::procedural-macro-helpers"]
+
+[dependencies]
+cruet = "1.0.0"
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+syn = { version = "3", features = ["full"] }
+
+[lib]
+proc-macro = true

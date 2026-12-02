@@ -1,0 +1,25 @@
+//! The `rrails_rate_limits` store behind `Ctx::rate_limit`.
+
+use std::time::Duration;
+
+use rrails::rate_limit::hit;
+use rrails::testing::travel;
+
+#[test]
+fn rate_limit_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("rate_limits.sqlite3");
+    rrails::record::establish_connection(&db);
+
+    let minute = Duration::from_secs(60);
+    assert_eq!((1..=4).map(|_| hit("sessions#create:1.2.3.4", minute).unwrap()).collect::<Vec<_>>(), [1, 2, 3, 4]);
+
+    // other keys count separately
+    assert_eq!(hit("sessions#create:5.6.7.8", minute).unwrap(), 1);
+    assert_eq!(hit("sessions#create:1.2.3.4", minute).unwrap(), 5);
+
+    // an expired window starts over
+    assert_eq!(hit("short", minute).unwrap(), 1);
+    assert_eq!(hit("short", minute).unwrap(), 2);
+    travel(minute, || assert_eq!(hit("short", minute).unwrap(), 1));
+}

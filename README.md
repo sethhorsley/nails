@@ -1,16 +1,16 @@
 <div align="center">
 
-<img src="docs/assets/logo.png" alt="Nails" width="200">
+<img src="docs/assets/logo.png" alt="RRails" width="200">
 
 **Rails conventions, in Rust.**
 
-[![CI](https://github.com/wesleygrimes/nails/actions/workflows/ci.yml/badge.svg)](https://github.com/wesleygrimes/nails/actions/workflows/ci.yml)
+[![CI](https://github.com/sethhorsley/rrails/actions/workflows/ci.yml/badge.svg)](https://github.com/sethhorsley/rrails/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 ![Status: experimental](https://img.shields.io/badge/status-experimental-orange.svg)
 
 [Quick start](#quick-start) ·
 [Tour](#a-short-tour) ·
-[Rails → Nails](docs/rails-to-nails.md) ·
+[Rails → RRails](docs/rails-to-rrails.md) ·
 [Databases](docs/databases.md) ·
 [Contributing](CONTRIBUTING.md)
 
@@ -18,13 +18,13 @@
 
 ---
 
-If you know Rails, you already know most of Nails. `nails new`,
-`nails g scaffold`, `db:migrate`, fixtures and system tests work the way you
+If you know Rails, you already know most of RRails. `rrails new`,
+`rrails g scaffold`, `db:migrate`, fixtures and system tests work the way you
 expect, with the same names and the same app layout. Your models and
 controllers are plain synchronous Rust, with no `.await`.
 
 ```rust
-#[nails::model]
+#[rrails::model]
 #[derive(Debug, Clone, Default)]
 #[has_many(Comment, dependent = destroy)]
 pub struct Post {
@@ -39,42 +39,42 @@ let posts = Post::where_eq("published", true).order("created_at DESC").load()?;
 ```
 
 > [!NOTE]
-> Nails is young and built by one person. Use it for side projects, not
+> RRails is young and built by one person. Use it for side projects, not
 > production yet. Missing pieces are tracked in the
 > [Rails parity issues][parity].
 
-[parity]: https://github.com/wesleygrimes/nails/issues?q=is%3Aissue+is%3Aopen+label%3A%22rails+parity%22
+[parity]: https://github.com/sethhorsley/rrails/issues?q=is%3Aissue+is%3Aopen+label%3A%22rails+parity%22
 
 ## Quick start
 
 You need a Rust toolchain. Install the CLI from a checkout of this repo:
 
 ```sh
-git clone https://github.com/wesleygrimes/nails
-cd nails
-cargo install --path crates/nails-cli
+git clone https://github.com/sethhorsley/rrails
+cd rrails
+cargo install --path crates/rrails-cli
 ```
 
 Generated apps depend on this checkout by path, so keep it where it is. Set
-`NAILS_PATH` to use a different copy.
+`RRAILS_PATH` to use a different copy.
 
 Then make an app:
 
 ```sh
-nails new blog
+rrails new blog
 cd blog
-nails generate scaffold Post title:string body:text published:boolean
-nails db:migrate
-nails server        # http://localhost:3000/posts
+rrails generate scaffold Post title:string body:text published:boolean
+rrails db:migrate
+rrails server        # http://localhost:3000/posts
 ```
 
-Run `nails` with no arguments to list every command.
+Run `rrails` with no arguments to list every command.
 
 <details>
-<summary><b>What <code>nails new</code> makes</b></summary>
+<summary><b>What <code>rrails new</code> makes</b></summary>
 
 The same layout as a Rails app, with Rust files where Rails has Ruby. Here it
-is after `nails g scaffold Post title:string`:
+is after `rrails g scaffold Post title:string`:
 
 ```text
 blog/
@@ -117,7 +117,7 @@ blog/
 ├── public/                  # 404.html, 500.html, robots.txt, assets/
 ├── src/
 │   ├── lib.rs               # the Application: routes, migrations, jobs
-│   └── main.rs              # the binary behind `nails server`, `db:*`, ...
+│   └── main.rs              # the binary behind `rrails server`, `db:*`, ...
 ├── test/
 │   ├── controllers/posts_controller_test.rs
 │   ├── fixtures/posts.yml
@@ -132,7 +132,7 @@ blog/
 
 ## Features
 
-- **Active Record:** `#[nails::model]`, validations, callbacks,
+- **Active Record:** `#[rrails::model]`, validations, callbacks,
   transactions, `has_many`, `has_one`, `through`, polymorphic associations and
   `includes`.
 - **Controllers and routes:** `resources`, strong params, `before_action`,
@@ -142,7 +142,7 @@ blog/
 - **Generators:** `scaffold`, `model`, `migration`, `controller`, `job`,
   `mailer`, `script`, `system_test` and `authentication`.
 - **Jobs and mail:** `perform_later`, mailers with `deliver_later`, and a
-  mail preview at `/nails/mails` in development.
+  mail preview at `/rrails/mails` in development.
 - **Testing:** fixtures, integration tests, `assert_select`, and system tests
   in headless Chrome.
 - **Databases:** SQLite by default, Postgres with `-d postgresql`.
@@ -159,13 +159,13 @@ The code below is what the generators write, plus a few lines added by hand.
 
 ### Models
 
-A model is a struct with `#[nails::model]`. The table is the plural of the
+A model is a struct with `#[rrails::model]`. The table is the plural of the
 struct name. Associations are attributes; validations go in `Validations`.
 
 ```rust
-use nails::prelude::*;
+use rrails::prelude::*;
 
-#[nails::model]
+#[rrails::model]
 #[derive(Debug, Clone, Default)]
 #[has_many(Comment, dependent = destroy)]
 pub struct Post {
@@ -183,7 +183,7 @@ impl Validations for Post {
     }
 }
 
-#[nails::model]
+#[rrails::model]
 #[derive(Debug, Clone, Default)]
 pub struct Comment {
     pub id: i64,
@@ -236,7 +236,7 @@ Routes live in `config/routes.rs`:
 ```rust
 pub fn draw(r: &mut Routes) {
     r.resources::<PostsController>("posts");
-    r.get("/up", nails::health::show).as_("nails_health_check");
+    r.get("/up", rrails::health::show).as_("rrails_health_check");
 }
 ```
 
@@ -266,7 +266,7 @@ use Jinja call syntax. This is the scaffold's `index.html.jinja`:
 
 ### Tests
 
-`nails test` runs `test/`. Each test gets its own database, loaded with the
+`rrails test` runs `test/`. Each test gets its own database, loaded with the
 YAML fixtures in `test/fixtures` and rolled back at the end:
 
 ```rust
@@ -284,8 +284,8 @@ fn should_create_post() {
 }
 ```
 
-System tests drive headless Chrome. `nails g system_test posts` creates
-`test/system/posts_test.rs`, and `nails test:system` runs it. A failing
+System tests drive headless Chrome. `rrails g system_test posts` creates
+`test/system/posts_test.rs`, and `rrails test:system` runs it. A failing
 system test saves a screenshot to `tmp/screenshots/`.
 
 ```rust
@@ -307,47 +307,44 @@ fn creating_a_post() {
 Apps use SQLite by default. For Postgres, pass `-d postgresql`, as in Rails:
 
 ```sh
-nails new blog -d postgresql
+rrails new blog -d postgresql
 ```
 
 See [docs/databases.md](docs/databases.md) for `database.yml`,
 `DATABASE_URL` and how tests run on Postgres.
 
-## Rails → Nails
+## Rails → RRails
 
-A few common mappings. The [full list](docs/rails-to-nails.md) covers
+A few common mappings. The [full list](docs/rails-to-rrails.md) covers
 associations, jobs, mail, testing and the CLI.
 
-| Rails | Nails |
+| Rails | RRails |
 |---|---|
-| `class Post < ApplicationRecord` | `#[nails::model] struct Post` |
+| `class Post < ApplicationRecord` | `#[rrails::model] struct Post` |
 | `has_many :comments, dependent: :destroy` | `#[has_many(Comment, dependent = destroy)]` |
 | `Post.where(title: "x").order(...)` | `Post::where_eq("title", "x").order("...").load()` |
 | `resources :posts` | `r.resources::<PostsController>("posts")` |
 | `params.expect(post: [:title])` | `c.params().expect("post", &["title"])` |
 | `app/views/posts/index.html.erb` | `app/views/posts/index.html.jinja` |
 | `CleanupJob.perform_later(post)` | `CleanupJob { post_id }.perform_later()?` |
-| `bin/rails test` | `nails test` |
-| `bin/rails console` | `nails console` |
+| `bin/rails test` | `rrails test` |
+| `bin/rails console` | `rrails console` |
 
-## How Nails compares
+## How RRails compares
 
 **[Loco](https://loco.rs)** is also a Rails-inspired Rust framework. The
 differences:
 
-- Loco app code is async. Nails models and controllers are synchronous, like
+- Loco app code is async. RRails models and controllers are synchronous, like
   Rails.
-- Loco uses SeaORM. Nails has its own Active Record layer.
-- Loco has its own layout and names. Nails copies Rails as closely as Rust
+- Loco uses SeaORM. RRails has its own Active Record layer.
+- Loco has its own layout and names. RRails copies Rails as closely as Rust
   allows.
-- Loco is older, with releases and a community. Nails is new.
-
-**[Rust on Nails](https://rust-on-nails.com)** has a similar name but is a
-guide and starter template, not a framework. The two projects aren't related.
+- Loco is older, with releases and a community. RRails is new.
 
 ## Contributing
 
-Rails features Nails doesn't have yet (Active Storage, Action Cable, MySQL,
+Rails features RRails doesn't have yet (Active Storage, Action Cable, MySQL,
 Kamal deploys and more) are tracked as [Rails parity issues][parity]. Pick one
 up, or open an issue for anything else you miss.
 
@@ -356,7 +353,7 @@ the code is laid out.
 
 ## Contributors
 
-Thanks to everyone who has contributed to Nails. The [emoji key](https://allcontributors.org/docs/en/emoji-key) explains each contribution type.
+Thanks to everyone who has contributed to RRails. The [emoji key](https://allcontributors.org/docs/en/emoji-key) explains each contribution type.
 
 <!-- ALL-CONTRIBUTORS-LIST:START - Do not remove or modify this section -->
 <!-- prettier-ignore-start -->
@@ -364,8 +361,8 @@ Thanks to everyone who has contributed to Nails. The [emoji key](https://allcont
 <table>
   <tbody>
     <tr>
-      <td align="center" valign="top" width="14.28%"><a href="https://github.com/wesleygrimes"><img src="https://avatars.githubusercontent.com/u/324308?size=100" width="100px" height="100px" alt="Wes Grimes"/><br /><sub><b>Wes Grimes</b></sub></a><br /><a href="https://github.com/wesleygrimes/nails/commits?author=wesleygrimes" title="Code">💻</a> <a href="https://github.com/wesleygrimes/nails/commits?author=wesleygrimes" title="Documentation">📖</a> <a href="#maintenance-wesleygrimes" title="Maintenance">🚧</a></td>
-      <td align="center" valign="top" width="14.28%"><a href="http://mattbriggs.net"><img src="https://avatars.githubusercontent.com/u/89260?v=4&size=100" width="100px" height="100px" alt="Matt Briggs"/><br /><sub><b>Matt Briggs</b></sub></a><br /><a href="https://github.com/wesleygrimes/nails/commits?author=mbriggs" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/wesleygrimes"><img src="https://avatars.githubusercontent.com/u/324308?size=100" width="100px" height="100px" alt="Wes Grimes"/><br /><sub><b>Wes Grimes</b></sub></a><br /><a href="https://github.com/sethhorsley/rrails/commits?author=wesleygrimes" title="Code">💻</a> <a href="https://github.com/sethhorsley/rrails/commits?author=wesleygrimes" title="Documentation">📖</a> <a href="#maintenance-wesleygrimes" title="Maintenance">🚧</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="http://mattbriggs.net"><img src="https://avatars.githubusercontent.com/u/89260?v=4&size=100" width="100px" height="100px" alt="Matt Briggs"/><br /><sub><b>Matt Briggs</b></sub></a><br /><a href="https://github.com/sethhorsley/rrails/commits?author=mbriggs" title="Code">💻</a></td>
     </tr>
   </tbody>
 </table>
@@ -381,5 +378,5 @@ Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT) at your option.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted
-for inclusion in Nails by you, as defined in the Apache-2.0 license, shall be
+for inclusion in RRails by you, as defined in the Apache-2.0 license, shall be
 dual licensed as above, without any additional terms or conditions.

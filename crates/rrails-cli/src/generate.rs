@@ -1,0 +1,711 @@
+//! `rrails generate scaffold|model|migration|controller|authentication|...`
+
+use std::path::Path;
+
+use crate::templates::scaffold as t;
+use crate::{append_line, create_file};
+
+const USAGE: &str = "Usage: rrails generate GENERATOR [args]
+
+Generators:
+  scaffold   NAME [field:type ...]   Model, migration, controller, views and routes
+  model      NAME [field:type ...]   Model and migration
+  migration  NAME [field:type ...]   Migration (CreateXs, AddXToYs, RemoveXFromYs)
+  controller NAME [action ...]       Controller, views and GET routes
+  job        NAME                    Background job (perform_later)
+  mailer     NAME [action ...]       Mailer with HTML and text views
+  script     NAME                    One-off script in script/ (rrails runner script/NAME.rs)
+  system_test NAME                   Browser test in test/system (rrails test:system)
+  authentication                     User and Session models, sign-in, sign-out and password resets
+
+Field types: string text integer float decimal decimal{10,2} boolean date datetime references";
+
+pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
+    if args.first().is_some_and(|kind| kind == "authentication") {
+        return authentication(root);
+    }
+    let (Some(kind), Some(name)) = (args.first(), args.get(1)) else {
+        return Err(USAGE.into());
+    };
+    let rest = &args[2..];
+    match kind.as_str() {
+        "scaffold" => scaffold(root, name, rest),
+        "model" => model(root, name, rest),
+        "migration" => migration(root, name, rest),
+        "controller" => controller(root, name, rest),
+        "job" => job(root, name),
+        "mailer" => mailer(root, name, rest),
+        "script" => crate::runner::generate_script(root, name),
+        "system_test" => system_test(root, name),
+        other => Err(format!("Could not find generator '{other}'.\n\n{USAGE}")),
+    }
+}
+
+/// Every inflection of a model name a template needs.
+struct Names {
+    class: String,
+    singular: String,
+    plural: String,
+    plural_class: String,
+    human: String,
+    human_plural: String,
+}
+
+impl Names {
+    fn new(name: &str) -> Self {
+        let singular = cruet::to_singular(&cruet::to_snake_case(name));
+        let plural = cruet::to_plural(&singular);
+        Self {
+            class: cruet::to_pascal_case(&singular),
+            plural_class: cruet::to_pascal_case(&plural),
+            human: cruet::to_sentence_case(&singular),
+            human_plural: cruet::to_sentence_case(&plural),
+            singular,
+            plural,
+        }
+    }
+
+    fn fill(&self, template: &str) -> String {
+        template
+            .replace("__PLURAL_CLASS__", &self.plural_class)
+            .replace("__CLASS__", &self.class)
+            .replace("__HUMAN_PLURAL_LOWER__", &self.human_plural.to_lowercase())
+            .replace("__HUMAN_PLURAL__", &self.human_plural)
+            .replace("__HUMAN_LOWER__", &self.human.to_lowercase())
+            .replace("__HUMAN__", &self.human)
+            .replace("__PLURAL__", &self.plural)
+            .replace("__SINGULAR__", &self.singular)
+    }
+}
+
+struct Field {
+    name: String,
+    kind: String,
+    /// `.precision(10).scale(2)` from `decimal{10,2}`.
+    modifiers: String,
+}
+
+impl Field {
+    /// `commentable:references{polymorphic}` becomes two fields: the
+    /// reference (`commentable_id`) and its `commentable_type`.
+    fn parse(args: &[String]) -> Result<Vec<Field>, String> {
+        let mut fields = vec![];
+        for a in args {
+            let mut parts = a.split(':');
+            let name = cruet::to_snake_case(parts.next().unwrap_or_default());
+            let mut kind = parts.next().unwrap_or("string").to_string();
+            if matches!(kind.as_str(), "references{polymorphic}" | "belongs_to{polymorphic}") {
+                fields.push(Field { name: name.clone(), kind: "polymorphic".into(), modifiers: String::new() });
+                fields.push(Field { name: format!("{name}_type"), kind: "polymorphic_type".into(), modifiers: String::new() });
+                continue;
+            }
+            let mut modifiers = String::new();
+            // Like Rails, `decimal{10-2}` and `decimal{10.2}` too, since the shell expands `{10,2}` unless quoted.
+            if let Some(options) = kind.strip_prefix("decimal{").and_then(|o| o.strip_suffix('}')) {
+                let Some((precision, scale)) = options.split_once([',', '.', '-']).and_then(|(p, s)| Some((p.parse::<u32>().ok()?, s.parse::<u32>().ok()?)))
+                else {
+                    return Err(format!("Could not generate field '{name}': expected decimal{{precision,scale}}, got '{kind}'."));
+                };
+                modifiers = format!(".precision({precision}).scale({scale})");
+                kind = "decimal".into();
+            }
+            let known = ["string", "text", "integer", "float", "decimal", "boolean", "date", "datetime", "timestamp", "references", "belongs_to"];
+            if !known.contains(&kind.as_str()) {
+                return Err(format!("Could not generate field '{name}' with unknown type '{kind}'."));
+            }
+            fields.push(Field { name, kind, modifiers });
+        }
+        Ok(fields)
+    }
+
+    fn is_reference(&self) -> bool {
+        matches!(self.kind.as_str(), "references" | "belongs_to" | "polymorphic")
+    }
+
+    /// The `#[belongs_to(...)]` line for the model struct, if any.
+    fn belongs_to_attribute(&self) -> String {
+        match self.kind.as_str() {
+            "polymorphic" => "    #[belongs_to(polymorphic)]\n".into(),
+            _ if self.is_reference() => format!("    #[belongs_to({})]\n", cruet::to_pascal_case(&self.name)),
+            _ => String::new(),
+        }
+    }
+
+    /// The type for `add_column` / `remove_column`.
+    fn column_kind(&self) -> &str {
+        match self.kind.as_str() {
+            "polymorphic" => "integer",
+            "polymorphic_type" => "string",
+            k => k,
+        }
+    }
+
+    fn column(&self) -> String {
+        if self.is_reference() { format!("{}_id", self.name) } else { self.name.clone() }
+    }
+
+    fn rust_type(&self) -> &'static str {
+        match self.kind.as_str() {
+            "integer" | "references" | "belongs_to" | "polymorphic" => "i64",
+            "float" => "f64",
+            "decimal" => "Decimal",
+            "boolean" => "bool",
+            "date" => "Option<Date>",
+            "datetime" | "timestamp" => "Option<DateTime>",
+            _ => "String",
+        }
+    }
+
+    fn migration_line(&self) -> String {
+        match self.kind.as_str() {
+            "references" | "belongs_to" => format!("        t.references({:?});\n", self.name),
+            "polymorphic" => format!("        t.references_polymorphic({:?});\n", self.name),
+            "polymorphic_type" => String::new(),
+            "timestamp" => format!("        t.datetime({:?});\n", self.name),
+            k => format!("        t.{k}({:?}){};\n", self.name, self.modifiers),
+        }
+    }
+
+    /// A sample value for `test/fixtures/*.yml`, like Rails' MyString.
+    fn fixture_line(&self) -> String {
+        let value = match self.kind.as_str() {
+            "references" | "belongs_to" | "polymorphic" => "one".to_string(),
+            "polymorphic_type" => cruet::to_pascal_case(self.name.trim_end_matches("_type")),
+            "text" => "MyText".into(),
+            "integer" => "1".into(),
+            "float" | "decimal" => "9.99".into(),
+            "boolean" => "false".into(),
+            "date" => chrono::Utc::now().format("%Y-%m-%d").to_string(),
+            // Whole minutes, so system tests can enter it in a datetime-local input.
+            "datetime" | "timestamp" => chrono::Utc::now().format("%Y-%m-%d %H:%M:00").to_string(),
+            _ => "MyString".into(),
+        };
+        format!("  {}: {value}\n", self.name)
+    }
+
+    /// The field as a form param value in generated controller tests.
+    fn test_param(&self, record: &str) -> String {
+        let field = format!("{record}.{}", self.column());
+        match self.rust_type() {
+            "String" => format!("{field}.clone()"),
+            t if t.starts_with("Option") => format!("{field}.map(|v| v.to_string()).unwrap_or_default()"),
+            _ => format!("{field}.to_string()"),
+        }
+    }
+
+    /// Filling in the field's form input from `record` in a generated system
+    /// test, like Rails' `fill_in "Title", with: @post.title`.
+    fn system_test_step(&self, record: &str) -> String {
+        let label = cruet::to_sentence_case(&self.name);
+        if self.kind == "boolean" {
+            return format!("    if {record}.{} {{\n        t.check({label:?});\n    }}\n", self.column());
+        }
+        let value = match self.kind.as_str() {
+            "datetime" | "timestamp" => format!("{record}.{}.map(|v| v.format(\"%Y-%m-%dT%H:%M\").to_string()).unwrap_or_default()", self.column()),
+            _ => self.test_param(record),
+        };
+        let value = value.strip_suffix(".clone()").unwrap_or(&value);
+        format!("    t.fill_in({label:?}, &{value});\n")
+    }
+
+    fn form_helper(&self) -> &'static str {
+        match self.kind.as_str() {
+            "text" => "text_area",
+            "integer" => "number_field",
+            "boolean" => "check_box",
+            "date" => "date_field",
+            "datetime" | "timestamp" => "datetime_field",
+            _ => "text_field",
+        }
+    }
+}
+
+fn timestamp(root: &Path) -> String {
+    let mut ts: u64 = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string().parse().unwrap();
+    // Two migrations generated in the same second still get distinct versions.
+    let taken = |v: u64| {
+        std::fs::read_dir(root.join("db/migrate")).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with(&v.to_string()))
+    };
+    while taken(ts) {
+        ts += 1;
+    }
+    ts.to_string()
+}
+
+/// Rewrites `db/migrate/mod.rs` from the migration files on disk.
+fn regenerate_migrations_mod(root: &Path) -> Result<(), String> {
+    let mut files: Vec<String> = std::fs::read_dir(root.join("db/migrate"))
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|f| f.ends_with(".rs") && f != "mod.rs" && f.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        .collect();
+    files.sort();
+    let mut mods = String::new();
+    let mut list = String::new();
+    for f in &files {
+        let stem = f.trim_end_matches(".rs");
+        let (version, name) = stem.split_once('_').unwrap_or((stem, stem));
+        mods.push_str(&format!("#[path = \"{f}\"]\nmod m{stem};\n"));
+        list.push_str(&format!("        Migration::new(\"{version}\", \"{}\", m{stem}::change),\n", cruet::to_pascal_case(name)));
+    }
+    let body = format!(
+        "// This file is regenerated by `rrails generate`. It lists every migration in\n// db/migrate in version order.\nuse rrails::Migration;\n\n{mods}\npub fn all() -> Vec<Migration> {{\n    vec![\n{list}    ]\n}}\n"
+    );
+    std::fs::write(root.join("db/migrate/mod.rs"), body).map_err(|e| e.to_string())
+}
+
+fn write_migration(root: &Path, file_name: &str, body: &str) -> Result<(), String> {
+    let rel = format!("db/migrate/{}_{file_name}.rs", timestamp(root));
+    create_file(root, &rel, &t::MIGRATION.replace("__BODY__", body))?;
+    regenerate_migrations_mod(root)
+}
+
+fn add_route(root: &Path, line: &str) -> Result<(), String> {
+    let path = root.join("config/routes.rs");
+    let routes = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    if routes.contains(line.trim()) {
+        return Ok(());
+    }
+    let anchor = "pub fn draw(r: &mut Routes) {";
+    let at = routes.find(anchor).ok_or("config/routes.rs has no `pub fn draw(r: &mut Routes) {`")? + anchor.len();
+    let updated = format!("{}\n{line}{}", &routes[..at], &routes[at..]);
+    std::fs::write(&path, updated).map_err(|e| e.to_string())?;
+    println!("       \x1b[1;32mroute\x1b[0m  {}", line.trim());
+    Ok(())
+}
+
+/// The file holding the `rrails::Application` builder chain.
+fn application_file(root: &Path) -> std::path::PathBuf {
+    let lib = root.join("src/lib.rs");
+    if lib.exists() { lib } else { root.join("src/main.rs") }
+}
+
+/// API apps (`rrails new --api`) call `.api_only()` on the application.
+fn is_api(root: &Path) -> bool {
+    std::fs::read_to_string(application_file(root)).is_ok_and(|m| m.contains(".api_only()"))
+}
+
+/// Makes sure the app has a test suite. Apps from before RRails had tests keep
+/// everything in src/main.rs; split that into src/lib.rs so tests can link it.
+fn ensure_test_setup(root: &Path) -> Result<(), String> {
+    let app = crate::package_name(root)?;
+    let fill = |s: &str| s.replace("__APP__", &app);
+    if !root.join("src/lib.rs").exists() {
+        let main = std::fs::read_to_string(root.join("src/main.rs")).map_err(|e| e.to_string())?;
+        let (Some(start), Some(end)) = (main.find("rrails::Application::new("), main.find(".run();")) else {
+            return Err("src/main.rs doesn't look like a generated RRails main; move the app into src/lib.rs with `pub fn application()` to add tests".into());
+        };
+        let mods: String = main
+            .lines()
+            .filter(|l| l.starts_with("#[path") || l.starts_with("mod "))
+            .map(|l| if l.starts_with("mod ") { format!("pub {l}\n") } else { format!("{l}\n") })
+            .collect();
+        let chain = main[start..end].trim_end();
+        let lib = format!(
+            "// The app's code, compiled as a library so the binary and the tests share it.\n\n{mods}\npub fn application() -> rrails::Application {{\n    {chain}\n}}\n"
+        );
+        std::fs::write(root.join("src/lib.rs"), lib).map_err(|e| e.to_string())?;
+        std::fs::write(root.join("src/main.rs"), fill(crate::templates::app::MAIN_RS)).map_err(|e| e.to_string())?;
+        println!("     \x1b[1;33mconvert\x1b[0m  src/main.rs -> src/lib.rs + src/main.rs");
+    }
+    let cargo_path = root.join("Cargo.toml");
+    let cargo = std::fs::read_to_string(&cargo_path).map_err(|e| e.to_string())?;
+    if !cargo.contains("[[test]]") {
+        let block = "# `rrails test` runs the suite in test/, like Rails' test directory.\n[[test]]\nname = \"test\"\npath = \"test/main.rs\"\n\n";
+        let updated = match cargo.find("# Keeps this app out") {
+            Some(i) => format!("{}{block}{}", &cargo[..i], &cargo[i..]),
+            None => format!("{cargo}\n{block}"),
+        };
+        std::fs::write(&cargo_path, updated).map_err(|e| e.to_string())?;
+    }
+    use crate::templates::app as a;
+    for (rel, contents) in [
+        ("test/main.rs", a::TEST_MAIN),
+        ("test/test_helper.rs", a::TEST_HELPER),
+        ("test/models/mod.rs", a::TEST_MODELS_MOD),
+        ("test/controllers/mod.rs", a::TEST_CONTROLLERS_MOD),
+    ] {
+        if !root.join(rel).exists() {
+            create_file(root, rel, &fill(contents))?;
+        }
+    }
+    Ok(())
+}
+
+fn model(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
+    let n = Names::new(name);
+    let fields = Field::parse(args)?;
+    println!("      \x1b[1;32minvoke\x1b[0m  active_record");
+    let mut body = format!("    m.create_table({:?}, |t| {{\n", n.plural);
+    for f in &fields {
+        body.push_str(&f.migration_line());
+    }
+    body.push_str("        t.timestamps();\n    });\n");
+    write_migration(root, &format!("create_{}", n.plural), &body)?;
+
+    ensure_test_setup(root)?;
+    println!("      \x1b[1;32minvoke\x1b[0m  test_unit");
+    create_file(root, &format!("test/models/{}_test.rs", n.singular), t::MODEL_TEST)?;
+    append_line(root, "test/models/mod.rs", &format!("mod {}_test;", n.singular))?;
+    let fixture_fields: String = fields.iter().map(Field::fixture_line).collect();
+    let fixture_fields = if fixture_fields.is_empty() { "  # column: value\n".to_string() } else { fixture_fields };
+    create_file(root, &format!("test/fixtures/{}.yml", n.plural), &format!("{}\n", n.fill(t::FIXTURE).replace("__FIELDS__", &fixture_fields).trim_end()))?;
+
+    let struct_fields: String = fields.iter().map(|f| format!("{}    pub {}: {},\n", f.belongs_to_attribute(), f.column(), f.rust_type())).collect();
+    create_file(root, &format!("app/models/{}.rs", n.singular), &n.fill(t::MODEL).replace("__FIELDS__", &struct_fields))?;
+    append_line(root, "app/models/mod.rs", &format!("pub mod {};", n.singular))?;
+    append_line(root, "app/models/mod.rs", &format!("pub use {}::{};", n.singular, n.class))
+}
+
+fn scaffold(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
+    let n = Names::new(name);
+    let fields = Field::parse(args)?;
+    model(root, name, args)?;
+
+    println!("      \x1b[1;32minvoke\x1b[0m  resource_route");
+    if is_api(root) {
+        // API apps have no new/edit forms, like `resources` under config.api_only.
+        add_route(
+            root,
+            &format!("    r.resources_only::<{}Controller>({:?}, &[\"index\", \"show\", \"create\", \"update\", \"destroy\"]);", n.plural_class, n.plural),
+        )?;
+    } else {
+        add_route(root, &format!("    r.resources::<{}Controller>({:?});", n.plural_class, n.plural))?;
+    }
+
+    println!("      \x1b[1;32minvoke\x1b[0m  scaffold_controller");
+    let api = is_api(root);
+    let permit = fields.iter().map(|f| format!("{:?}", f.column())).collect::<Vec<_>>().join(", ");
+    let controller_file = format!("{}_controller", n.plural);
+    let template = if api { t::API_CONTROLLER } else { t::CONTROLLER };
+    create_file(root, &format!("app/controllers/{controller_file}.rs"), &n.fill(template).replace("__PERMIT__", &permit))?;
+    append_line(root, "app/controllers/mod.rs", &format!("pub mod {controller_file};"))?;
+    append_line(root, "app/controllers/mod.rs", &format!("pub use {controller_file}::{}Controller;", n.plural_class))?;
+
+    let params = fields.iter().map(|f| format!("(\"{}[{}]\", {})", n.singular, f.column(), f.test_param(&n.singular))).collect::<Vec<_>>().join(", ");
+    let json = fields.iter().map(|f| format!("\"{}\": {}.{}", f.column(), n.singular, f.column())).collect::<Vec<_>>().join(", ");
+    let test = if api { t::API_CONTROLLER_TEST } else { t::CONTROLLER_TEST };
+    create_file(root, &format!("test/controllers/{controller_file}_test.rs"), &n.fill(test).replace("__PARAMS__", &params).replace("__JSON__", &json))?;
+    append_line(root, "test/controllers/mod.rs", &format!("mod {controller_file}_test;"))?;
+
+    if api {
+        return Ok(());
+    }
+
+    let attributes: String = fields
+        .iter()
+        .map(|f| {
+            // Optional dates render blank instead of `none`.
+            let value = format!("{}.{}", n.singular, f.column());
+            let shown = match f.rust_type() {
+                "bool" => format!("\"true\" if {value} else \"false\""),
+                t if t.starts_with("Option") => format!("{value} or \"\""),
+                _ => value,
+            };
+            format!("  <div>\n    <strong>{}:</strong>\n    {{{{ {shown} }}}}\n  </div>\n\n", cruet::to_sentence_case(&f.name))
+        })
+        .collect();
+    let form_fields: String = fields
+        .iter()
+        .map(|f| {
+            format!(
+                "  <div>\n    {{{{ label({:?}, style=\"display: block\") }}}}\n    {{{{ {}({:?}) }}}}\n  </div>\n\n",
+                f.column(),
+                f.form_helper(),
+                f.column()
+            )
+        })
+        .collect();
+
+    let views = format!("app/views/{}", n.plural);
+    create_file(root, &format!("{views}/index.html.jinja"), &n.fill(t::INDEX))?;
+    create_file(root, &format!("{views}/edit.html.jinja"), &n.fill(t::EDIT))?;
+    create_file(root, &format!("{views}/show.html.jinja"), &n.fill(t::SHOW))?;
+    create_file(root, &format!("{views}/new.html.jinja"), &n.fill(t::NEW))?;
+    create_file(root, &format!("{views}/_form.html.jinja"), &n.fill(t::FORM).replace("__FIELDS__", &form_fields))?;
+    let json_attributes: String = fields.iter().map(|f| format!("  {:?}: {{{{ {}.{} }}}},\n", f.column(), n.singular, f.column())).collect();
+    create_file(root, &format!("{views}/index.json.jinja"), &n.fill(t::INDEX_JSON))?;
+    create_file(root, &format!("{views}/show.json.jinja"), &n.fill(t::SHOW_JSON))?;
+    create_file(root, &format!("{views}/_{}.json.jinja", n.singular), &n.fill(t::PARTIAL_JSON).replace("__ATTRIBUTES__", &json_attributes))?;
+    create_file(root, &format!("{views}/_{}.html.jinja", n.singular), &n.fill(t::PARTIAL).replace("__ATTRIBUTES__", &format!("{}\n", attributes.trim_end())))?;
+
+    println!("      \x1b[1;32minvoke\x1b[0m  system_test");
+    ensure_system_test_setup(root)?;
+    let mut sorted: Vec<&Field> = fields.iter().collect();
+    sorted.sort_by_key(|f| f.column());
+    let steps: String = sorted.iter().map(|f| f.system_test_step(&n.singular)).collect();
+    let steps = if steps.is_empty() { steps } else { format!("{steps}\n") };
+    create_file(root, &format!("test/system/{}_test.rs", n.plural), &n.fill(t::SCAFFOLD_SYSTEM_TEST).replace("__FIELDS__", &steps))?;
+    append_line(root, "test/system/main.rs", &format!("mod {}_test;", n.plural))
+}
+
+fn migration(root: &Path, name: &str, args: &[String]) -> Result<(), String> {
+    let fields = Field::parse(args)?;
+    let snake = cruet::to_snake_case(name);
+    let body = if let Some(table) = snake.strip_prefix("create_") {
+        let mut b = format!("    m.create_table({table:?}, |t| {{\n");
+        fields.iter().for_each(|f| b.push_str(&f.migration_line()));
+        b.push_str("        t.timestamps();\n    });\n");
+        b
+    } else if let Some((_, table)) = snake.strip_prefix("add_").and_then(|s| s.rsplit_once("_to_")) {
+        let mut body: String =
+            fields.iter().map(|f| format!("    m.add_column({table:?}, {:?}, {:?}){};\n", f.column(), f.column_kind(), f.modifiers)).collect();
+        for f in fields.iter().filter(|f| f.kind == "polymorphic") {
+            body.push_str(&format!("    m.add_index({table:?}, &[\"{0}_type\", \"{0}_id\"], false);\n", f.name));
+        }
+        body
+    } else if let Some((_, table)) = snake.strip_prefix("remove_").and_then(|s| s.rsplit_once("_from_")) {
+        let mut body = String::new();
+        for f in fields.iter().filter(|f| f.kind == "polymorphic") {
+            body.push_str(&format!("    m.remove_index({table:?}, &[\"{0}_type\", \"{0}_id\"]);\n", f.name));
+        }
+        body.extend(fields.iter().map(|f| format!("    m.remove_column({table:?}, {:?}, Some({:?}));\n", f.column(), f.column_kind())));
+        body
+    } else {
+        "    // m.add_column(\"posts\", \"published\", \"boolean\");\n".to_string()
+    };
+    write_migration(root, &snake, &body)
+}
+
+fn controller(root: &Path, name: &str, actions: &[String]) -> Result<(), String> {
+    let snake = cruet::to_snake_case(name.trim_end_matches("Controller"));
+    let class = cruet::to_pascal_case(&snake);
+    let file = format!("{snake}_controller");
+    let mut fns = String::new();
+    for action in actions {
+        fns.push_str(&format!(
+            "    // GET /{snake}/{action}\n    pub fn {action}(c: &mut Ctx) -> Result<Response> {{\n        c.render(context! {{}})\n    }}\n\n"
+        ));
+    }
+    let body = t::PLAIN_CONTROLLER.replace("__PLURAL_CLASS__", &class).replace("__ACTIONS__", &format!("{}\n", fns.trim_end()));
+    create_file(root, &format!("app/controllers/{file}.rs"), &body)?;
+    append_line(root, "app/controllers/mod.rs", &format!("pub mod {file};"))?;
+    append_line(root, "app/controllers/mod.rs", &format!("pub use {file}::{class}Controller;"))?;
+    for action in actions {
+        add_route(root, &format!("    r.get(\"/{snake}/{action}\", {class}Controller::{action});"))?;
+        create_file(
+            root,
+            &format!("app/views/{snake}/{action}.html.jinja"),
+            &format!("<h1>{class}#{action}</h1>\n<p>Find me in app/views/{snake}/{action}.html.jinja</p>\n"),
+        )?;
+    }
+    Ok(())
+}
+
+/// Apps generated before jobs and mailers existed get the wiring on first use.
+fn ensure_app_module(root: &Path, module: &str, mod_template: &str) -> Result<(), String> {
+    create_file(root, &format!("app/{module}/mod.rs"), mod_template)?;
+    append_line(root, "app/mod.rs", &format!("pub mod {module};"))
+}
+
+fn job(root: &Path, name: &str) -> Result<(), String> {
+    let base = cruet::to_snake_case(name.trim_end_matches("Job"));
+    let class = cruet::to_pascal_case(&base);
+    let file = format!("{base}_job");
+    ensure_app_module(root, "jobs", crate::templates::app::JOBS_MOD)?;
+
+    // Wire the registry into the application and serde into Cargo.toml if missing.
+    let main_path = application_file(root);
+    let main = std::fs::read_to_string(&main_path).map_err(|e| e.to_string())?;
+    if !main.contains(".jobs(") {
+        let updated = main.replacen(".routes(routes::draw)", ".routes(routes::draw)\n        .jobs(app::jobs::register)", 1);
+        std::fs::write(&main_path, updated).map_err(|e| e.to_string())?;
+    }
+    let cargo_path = root.join("Cargo.toml");
+    let cargo = std::fs::read_to_string(&cargo_path).map_err(|e| e.to_string())?;
+    if !cargo.contains("\nserde") {
+        let updated = cargo.replacen("[dependencies]\n", "[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\n", 1);
+        std::fs::write(&cargo_path, updated).map_err(|e| e.to_string())?;
+    }
+
+    println!("      \x1b[1;32minvoke\x1b[0m  job");
+    create_file(root, &format!("app/jobs/{file}.rs"), &t::JOB.replace("__CLASS__", &class))?;
+    let mod_path = root.join("app/jobs/mod.rs");
+    let jobs_mod = std::fs::read_to_string(&mod_path).map_err(|e| e.to_string())?;
+    let register = format!("    j.register::<{class}Job>();\n");
+    if !jobs_mod.contains(register.trim()) {
+        let anchor = "pub fn register(j: &mut Jobs) {\n";
+        let updated = jobs_mod.replacen(anchor, &format!("{anchor}{register}"), 1);
+        std::fs::write(&mod_path, updated).map_err(|e| e.to_string())?;
+    }
+    append_line(root, "app/jobs/mod.rs", &format!("pub mod {file};"))?;
+    append_line(root, "app/jobs/mod.rs", &format!("pub use {file}::{class}Job;"))
+}
+
+fn ensure_mailers(root: &Path) -> Result<(), String> {
+    ensure_app_module(root, "mailers", crate::templates::app::MAILERS_MOD)?;
+    create_file(root, "app/views/layouts/mailer.html.jinja", crate::templates::app::MAILER_LAYOUT_HTML)?;
+    create_file(root, "app/views/layouts/mailer.text.jinja", crate::templates::app::MAILER_LAYOUT_TEXT)?;
+    create_file(root, "app/mailers/previews/mod.rs", crate::templates::app::PREVIEWS_MOD)?;
+    append_line(root, "app/mailers/mod.rs", "pub mod previews;")?;
+    let main_path = application_file(root);
+    let main = std::fs::read_to_string(&main_path).map_err(|e| e.to_string())?;
+    if !main.contains(".mailer_previews(") {
+        let updated = main.replacen(".routes(routes::draw)", ".routes(routes::draw)\n        .mailer_previews(app::mailers::previews::register)", 1);
+        std::fs::write(&main_path, updated).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// `test/mailers/previews/<mailer>_preview.rb`, compiled into the app so the
+/// dev server can render it.
+fn mailer_preview(root: &Path, file: &str, imports: &str, adds: &str) -> Result<(), String> {
+    let contents = t::MAILER_PREVIEW.replace("__FILE__", file).replace("__IMPORTS__", imports).replace("__ADDS__", adds);
+    create_file(root, &format!("app/mailers/previews/{file}_preview.rs"), &contents)?;
+    let mod_path = root.join("app/mailers/previews/mod.rs");
+    let previews_mod = std::fs::read_to_string(&mod_path).map_err(|e| e.to_string())?;
+    let register = format!("    {file}_preview::register(p);\n");
+    if !previews_mod.contains(register.trim()) {
+        let anchor = "pub fn register(p: &mut MailerPreviews) {\n";
+        std::fs::write(&mod_path, previews_mod.replacen(anchor, &format!("{anchor}{register}"), 1)).map_err(|e| e.to_string())?;
+    }
+    append_line(root, "app/mailers/previews/mod.rs", &format!("pub mod {file}_preview;"))
+}
+
+fn mailer(root: &Path, name: &str, actions: &[String]) -> Result<(), String> {
+    let base = cruet::to_snake_case(name.trim_end_matches("Mailer"));
+    let class = cruet::to_pascal_case(&base);
+    let file = format!("{base}_mailer");
+    ensure_mailers(root)?;
+
+    let mut fns = String::new();
+    for action in actions {
+        fns.push_str(&format!(
+            "    // Subject defaults to {:?}.\n    pub fn {action}() -> Mail {{\n        let greeting = \"Hi\";\n        Mail::new(\"{file}/{action}\").to(\"to@example.org\").with(context! {{ greeting }})\n    }}\n\n",
+            cruet::to_sentence_case(action)
+        ));
+    }
+    println!("      \x1b[1;32minvoke\x1b[0m  mailer");
+    create_file(root, &format!("app/mailers/{file}.rs"), &t::MAILER.replace("__CLASS__", &class).replace("__ACTIONS__", &format!("{}\n", fns.trim_end())))?;
+    append_line(root, "app/mailers/mod.rs", &format!("pub mod {file};"))?;
+    append_line(root, "app/mailers/mod.rs", &format!("pub use {file}::{class}Mailer;"))?;
+    let adds: String = actions
+        .iter()
+        .map(|action| {
+            format!("    // Preview this email at http://localhost:3000/rrails/mailers/{file}/{action}\n    p.add(\"{file}/{action}\", || Ok({class}Mailer::{action}()));\n")
+        })
+        .collect();
+    if !actions.is_empty() {
+        mailer_preview(root, &file, &format!("use rrails::MailerPreviews;\n\nuse crate::app::mailers::{class}Mailer;\n"), &adds)?;
+    }
+    for action in actions {
+        create_file(
+            root,
+            &format!("app/views/{file}/{action}.html.jinja"),
+            &format!("<h1>{class}#{action}</h1>\n\n<p>\n  {{{{ greeting }}}}, find me in app/views/{file}/{action}.html.jinja\n</p>\n"),
+        )?;
+        create_file(
+            root,
+            &format!("app/views/{file}/{action}.text.jinja"),
+            &format!("{class}#{action}\n\n{{{{ greeting }}}}, find me in app/views/{file}/{action}.text.jinja\n"),
+        )?;
+    }
+    Ok(())
+}
+
+/// `rails g system_test users`.
+fn system_test(root: &Path, name: &str) -> Result<(), String> {
+    ensure_system_test_setup(root)?;
+    let n = Names::new(name);
+    let file = format!("{}_test", cruet::to_snake_case(name));
+    create_file(root, &format!("test/system/{file}.rs"), &n.fill(t::SYSTEM_TEST))?;
+    append_line(root, "test/system/main.rs", &format!("mod {file};"))
+}
+
+/// The first system test sets up test/system and turns on rrails'
+/// `system-tests` feature for the app's tests.
+fn ensure_system_test_setup(root: &Path) -> Result<(), String> {
+    ensure_test_setup(root)?;
+    let app = crate::package_name(root)?;
+    let cargo_path = root.join("Cargo.toml");
+    let cargo = std::fs::read_to_string(&cargo_path).map_err(|e| e.to_string())?;
+    if !cargo.contains("test/system/main.rs") {
+        let rrails = cargo.lines().find(|l| l.starts_with("rrails = ")).ok_or("Cargo.toml has no `rrails = ` dependency")?;
+        // Add system-tests to any features the app already turns on (postgres).
+        let dev = match rrails.find("features = [") {
+            Some(i) => {
+                let at = i + "features = [".len();
+                format!("{}\"system-tests\", {}", &rrails[..at], &rrails[at..])
+            }
+            None => rrails.trim_end_matches('}').trim_end().to_string() + ", features = [\"system-tests\"] }",
+        };
+        let block = format!(
+            "# System tests drive headless Chrome; the feature stays out of the app binary.\n[dev-dependencies]\n{dev}\n\n# `rrails test:system` runs test/system, one test at a time.\n[[test]]\nname = \"system\"\npath = \"test/system/main.rs\"\n\n"
+        );
+        let updated = match cargo.find("# Keeps this app out") {
+            Some(i) => format!("{}{block}{}", &cargo[..i], &cargo[i..]),
+            None => format!("{cargo}\n{block}"),
+        };
+        std::fs::write(&cargo_path, updated).map_err(|e| e.to_string())?;
+        println!("      \x1b[1;33mupdate\x1b[0m  Cargo.toml");
+    }
+    use crate::templates::app as a;
+    if !root.join("test/system/main.rs").exists() {
+        create_file(root, "test/system/main.rs", a::SYSTEM_TEST_MAIN)?;
+        create_file(root, "test/system/application_system_test_case.rs", &a::APPLICATION_SYSTEM_TEST_CASE.replace("__APP__", &app))?;
+    }
+    Ok(())
+}
+
+/// `rails generate authentication`: users with `has_secure_password`,
+/// database-backed sessions, a sign-in page, emailed password resets and the
+/// functions controllers call to require sign-in.
+fn authentication(root: &Path) -> Result<(), String> {
+    use crate::templates::authentication as a;
+    if is_api(root) {
+        return Err("The authentication generator needs cookies and views, which API apps don't have.".into());
+    }
+    write_migration(root, "create_users", a::CREATE_USERS)?;
+    write_migration(root, "create_sessions", a::CREATE_SESSIONS)?;
+
+    for (name, class, template) in [("user", "User", a::USER), ("session", "Session", a::SESSION), ("current", "Current", a::CURRENT)] {
+        create_file(root, &format!("app/models/{name}.rs"), template)?;
+        append_line(root, "app/models/mod.rs", &format!("pub mod {name};"))?;
+        append_line(root, "app/models/mod.rs", &format!("pub use {name}::{class};"))?;
+    }
+
+    create_file(root, "app/controllers/authentication.rs", a::CONCERN)?;
+    append_line(root, "app/controllers/mod.rs", "pub mod authentication;")?;
+    create_file(root, "app/controllers/sessions_controller.rs", a::SESSIONS_CONTROLLER)?;
+    append_line(root, "app/controllers/mod.rs", "pub mod sessions_controller;")?;
+    append_line(root, "app/controllers/mod.rs", "pub use sessions_controller::SessionsController;")?;
+    create_file(root, "app/views/sessions/new.html.jinja", a::NEW_SESSION)?;
+    add_route(root, "    r.resource_only::<SessionsController>(\"session\", &[\"new\", \"create\", \"destroy\"]);")?;
+
+    ensure_mailers(root)?;
+    create_file(root, "app/mailers/passwords_mailer.rs", a::PASSWORDS_MAILER)?;
+    append_line(root, "app/mailers/mod.rs", "pub mod passwords_mailer;")?;
+    append_line(root, "app/mailers/mod.rs", "pub use passwords_mailer::PasswordsMailer;")?;
+    create_file(root, "app/views/passwords_mailer/reset.html.jinja", a::RESET_HTML)?;
+    create_file(root, "app/views/passwords_mailer/reset.text.jinja", a::RESET_TEXT)?;
+    mailer_preview(
+        root,
+        "passwords_mailer",
+        "use rrails::MailerPreviews;\nuse rrails::prelude::*;\n\nuse crate::app::mailers::PasswordsMailer;\nuse crate::app::models::User;\n",
+        "    // Preview this email at http://localhost:3000/rrails/mailers/passwords_mailer/reset\n    p.add(\"passwords_mailer/reset\", || {\n        let user = User::first()?.ok_or_else(|| Error::Other(\"Create a user to preview this email\".into()))?;\n        Ok(PasswordsMailer::reset(&user))\n    });\n",
+    )?;
+    create_file(root, "app/controllers/passwords_controller.rs", a::PASSWORDS_CONTROLLER)?;
+    append_line(root, "app/controllers/mod.rs", "pub mod passwords_controller;")?;
+    append_line(root, "app/controllers/mod.rs", "pub use passwords_controller::PasswordsController;")?;
+    create_file(root, "app/views/passwords/new.html.jinja", a::NEW_PASSWORD)?;
+    create_file(root, "app/views/passwords/edit.html.jinja", a::EDIT_PASSWORD)?;
+    add_route(root, "    r.resources_only::<PasswordsController>(\"passwords\", &[\"new\", \"create\", \"edit\", \"update\"]).param(\"token\");")?;
+
+    ensure_test_setup(root)?;
+    create_file(root, "test/fixtures/users.yml", a::USERS_FIXTURE)?;
+    create_file(root, "test/test_helpers/session_test_helper.rs", a::SESSION_TEST_HELPER)?;
+    append_line(root, "test/test_helpers/mod.rs", "pub mod session_test_helper;")?;
+    append_line(root, "test/main.rs", "mod test_helpers;")?;
+    append_line(root, "test/test_helper.rs", "pub use crate::test_helpers::session_test_helper::*;")?;
+    create_file(root, "test/models/user_test.rs", a::USER_TEST)?;
+    append_line(root, "test/models/mod.rs", "mod user_test;")?;
+    create_file(root, "test/controllers/sessions_controller_test.rs", a::SESSIONS_CONTROLLER_TEST)?;
+    append_line(root, "test/controllers/mod.rs", "mod sessions_controller_test;")?;
+    create_file(root, "test/controllers/passwords_controller_test.rs", a::PASSWORDS_CONTROLLER_TEST)?;
+    append_line(root, "test/controllers/mod.rs", "mod passwords_controller_test;")?;
+
+    println!("\nRequire sign-in in a controller with `fn before_action(c: &mut Ctx) -> Result<Option<Response>> {{ require_authentication(c) }}`");
+    println!("(from `crate::app::controllers::authentication`), and read the signed-in user with `Current::user(c)`.");
+    Ok(())
+}
