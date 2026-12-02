@@ -52,8 +52,12 @@ You need a Rust toolchain. Install the CLI from a checkout of this repo:
 ```sh
 git clone https://github.com/wesleygrimes/nails
 cd nails
-cargo install --path crates/nails-cli
+script/install.sh
 ```
+
+That runs `cargo install --path crates/nails-cli`, then `nails setup`, which
+compiles the framework once into a build directory every app shares
+(`~/.cache/nails`). After that, `nails new` only compiles the app itself.
 
 Generated apps depend on this checkout by path, so keep it where it is. Set
 `NAILS_PATH` to use a different copy.
