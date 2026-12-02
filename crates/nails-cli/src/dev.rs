@@ -19,7 +19,7 @@ pub fn server(root: &Path, args: &[String]) -> Result<(), String> {
     let port = flag(args, &["-p", "--port"]).or_else(|| std::env::var("PORT").ok()).unwrap_or_else(|| "3000".into());
     let bind = flag(args, &["-b", "--binding"]).unwrap_or_else(|| "127.0.0.1".into());
     let addr = format!("{bind}:{port}");
-    let bin = root.join("target/debug").join(crate::package_name(root)?);
+    let bin = crate::target_dir(root).join("debug").join(crate::package_name(root)?);
 
     println!("=> Nails dev server: watching {} for changes (Ctrl-C to stop)", WATCHED.join("/, ") + "/");
     let mut snapshot = scan(root);
