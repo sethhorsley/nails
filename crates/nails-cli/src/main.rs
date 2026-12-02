@@ -28,7 +28,8 @@ Inside an application:
   nails db:migrate                           Run pending migrations
   nails db:rollback [STEP=n]                 Revert the last migration(s)
   nails db:migrate:status                    Show migration status
-  nails db:seed | db:prepare | db:drop       Seed, set up, or drop the database
+  nails db:create | db:drop [--build]        Create or drop the database (--build: via the compiled app)
+  nails db:seed | db:prepare                 Seed or set up the database
   nails routes                               List all routes
   nails jobs                                 Run a background job worker
   nails jobs:status | jobs:work_off          Show queue counts / run due jobs once
@@ -76,6 +77,7 @@ fn main() {
         "console" | "c" => app_root().and_then(|root| runner::console(&root)),
         "runner" | "r" => app_root().and_then(|root| runner::runner(&root, rest)),
         "dbconsole" | "db" => app_root().and_then(|root| runner::dbconsole(&root)),
+        "db:create" | "db:drop" => app_root().and_then(|root| db_create_or_drop(&root, &args)),
         "routes" | "jobs" => app_root().map(|root| cargo(&root, &["run", "--quiet", "--"], &args)),
         c if c.starts_with("db:") || c.starts_with("jobs:") => app_root().map(|root| cargo(&root, &["run", "--quiet", "--"], &args)),
         other => Err(format!("Unrecognized command \"{other}\"\n\n{USAGE}")),
@@ -97,6 +99,20 @@ fn app_root() -> Result<PathBuf, String> {
             return Err("Not inside a Nails application. Run `nails new APP_PATH` to create one.".into());
         }
     }
+}
+
+/// `db:create` / `db:drop` need no app code, so this binary runs them itself
+/// instead of compiling the app. `--build` runs them in the app instead, as do
+/// Postgres apps (this binary is built without the `postgres` feature).
+fn db_create_or_drop(root: &Path, args: &[String]) -> Result<(), String> {
+    let env = std::env::var("NAILS_ENV").unwrap_or_else(|_| "development".into());
+    let postgres = nails::app::databases(root, &env).map_err(|e| e.to_string())?.iter().any(|db| matches!(db, nails::db::Config::Postgres(_)));
+    if postgres || args.iter().any(|a| a == "--build") {
+        let args: Vec<String> = args.iter().filter(|a| *a != "--build").cloned().collect();
+        cargo(root, &["run", "--quiet", "--"], &args);
+    }
+    let result = if args[0] == "db:create" { nails::app::create_databases(root, &env) } else { nails::app::drop_databases(root, &env) };
+    result.map_err(|e| format!("nails aborted!\n{}: {e}", e.class_name()))
 }
 
 /// Runs cargo in the app and exits with its status.

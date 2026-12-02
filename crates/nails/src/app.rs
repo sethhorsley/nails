@@ -287,20 +287,12 @@ impl Application {
             "db:migrate:status" => migration::status(&self.migrations),
             "db:schema:dump" => migration::dump_schema(&root.join("db/schema.sql")),
             "db:seed" => self.seeds.map(|s| s()).unwrap_or(Ok(())),
-            "db:create" => with_test_database(&env, db, crate::db::Config::load(&root, "test").ok()).iter().try_for_each(|db| {
-                let verb = if crate::db::create_database(db)? { "Created" } else { "Database already exists:" };
-                println!("{verb} database '{}'", db.name());
-                Ok(())
-            }),
+            "db:create" => create_databases(&root, &env),
             "db:prepare" | "db:setup" => crate::db::create_database(&db)
                 .and_then(|_| migration::migrate(&self.migrations))
                 .and_then(|_| migration::dump_schema(&root.join("db/schema.sql")))
                 .and_then(|_| self.seeds.map(|s| s()).unwrap_or(Ok(()))),
-            "db:drop" => with_test_database(&env, db, crate::db::Config::load(&root, "test").ok()).iter().try_for_each(|db| {
-                let verb = if crate::db::drop_database(db)? { "Dropped" } else { "Database does not exist:" };
-                println!("{verb} database '{}'", db.name());
-                Ok(())
-            }),
+            "db:drop" => drop_databases(&root, &env),
             "routes" => {
                 print!("{}", state.routes.table());
                 Ok(())
@@ -357,6 +349,29 @@ fn serve(state: Arc<AppState>, bind: &str, port: &str) {
         };
         axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown).await.expect("server");
     });
+}
+
+/// `db:create`. Needs no app code, so the `nails` CLI runs it without building the app.
+pub fn create_databases(root: &Path, env: &str) -> crate::error::Result<()> {
+    databases(root, env)?.iter().try_for_each(|db| {
+        let verb = if crate::db::create_database(db)? { "Created" } else { "Database already exists:" };
+        println!("{verb} database '{}'", db.name());
+        Ok(())
+    })
+}
+
+/// `db:drop`. Like `create_databases`, needs no app code.
+pub fn drop_databases(root: &Path, env: &str) -> crate::error::Result<()> {
+    databases(root, env)?.iter().try_for_each(|db| {
+        let verb = if crate::db::drop_database(db)? { "Dropped" } else { "Database does not exist:" };
+        println!("{verb} database '{}'", db.name());
+        Ok(())
+    })
+}
+
+/// The configs `db:create` and `db:drop` act on for `env`.
+pub fn databases(root: &Path, env: &str) -> crate::error::Result<Vec<crate::db::Config>> {
+    Ok(with_test_database(env, crate::db::Config::load(root, env)?, crate::db::Config::load(root, "test").ok()))
 }
 
 /// The databases `db:create` and `db:drop` act on: in development, the test
