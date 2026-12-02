@@ -38,6 +38,14 @@ Inside an application:
   nails version (-v)                         Show the Nails version";
 
 fn main() {
+    // Every app builds into one shared directory, like Ruby's shared gem
+    // directory, so the framework's dependencies compile once per machine.
+    if std::env::var_os("CARGO_TARGET_DIR").is_none()
+        && let Some(cache) = cache_dir()
+    {
+        // SAFETY: nothing else is running yet to read the environment.
+        unsafe { std::env::set_var("CARGO_TARGET_DIR", cache.join(VERSION).join("target")) };
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = args.first() else {
         println!("{USAGE}");
@@ -119,6 +127,18 @@ pub fn framework_path() -> PathBuf {
     std::env::var("NAILS_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../nails").canonicalize().expect("nails crate path"))
+}
+
+/// `~/.cache/nails` (or `$XDG_CACHE_HOME/nails`): one build directory per
+/// nails version.
+pub fn cache_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    Some(base.join("nails"))
+}
+
+/// Where cargo puts the app's build: the shared directory, or `target/`.
+pub fn target_dir(root: &Path) -> PathBuf {
+    root.join(std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into()))
 }
 
 /// Writes a file, printing Rails' `create` line. Never overwrites.

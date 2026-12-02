@@ -1,7 +1,7 @@
 //! `nails new APP_PATH`
 
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use crate::templates::app as t;
 use crate::{create_file, framework_path};
@@ -43,6 +43,26 @@ fn database_yml(name: &str, database: Database) -> String {
         Database::Sqlite => crate::templates::app::DATABASE_YML_SQLITE.to_string(),
         Database::Postgres => crate::templates::app::DATABASE_YML_POSTGRES.replace("__APP__", name),
     }
+}
+
+/// Starts the app's first build in the background, like `rails new` running
+/// `bundle install`, so it is done or under way by the first `nails db:migrate`.
+/// The framework's Cargo.lock pins the same dependency versions as other apps,
+/// so they reuse the shared build. Older nails versions' builds are deleted.
+fn warm_build(root: &Path, nails: &Path) -> Result<(), String> {
+    if let Ok(lock) = std::fs::read_to_string(nails.join("../../Cargo.lock")) {
+        create_file(root, "Cargo.lock", &lock)?;
+    }
+    if let Some(cache) = crate::cache_dir() {
+        for old in std::fs::read_dir(&cache).into_iter().flatten().flatten().filter(|e| e.file_name() != crate::VERSION) {
+            let _ = std::fs::remove_dir_all(old.path());
+        }
+    }
+    let started = Command::new("cargo").args(["build", "--quiet"]).current_dir(root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    if started.is_ok() {
+        println!("         \x1b[1;32mrun\x1b[0m  cargo build (in the background)");
+    }
+    Ok(())
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -127,6 +147,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             println!("         \x1b[1;32mrun\x1b[0m  git init from \".\"");
         }
     }
+    warm_build(&root, &nails)?;
     let postgres_note = if database == Database::Postgres { "  # Postgres must be running; config/database.yml has the connection.\n" } else { "" };
     println!(
         "\nDone! Next:\n\n  cd {path}\n{postgres_note}  nails db:create\n  nails generate scaffold Post title:string body:text\n  nails db:migrate\n  nails server\n"
