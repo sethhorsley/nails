@@ -897,7 +897,7 @@ fn insert_rows<M: Model>(rows: &[&[(&str, &dyn ToValue)]], unique_by: Option<&[&
             let target = keys.iter().map(|k| quote_ident(k)).collect::<Vec<_>>().join(", ");
             let sets: Vec<String> = columns
                 .iter()
-                .filter(|c| !keys.contains(c) && !(**c == "created_at" && stamps.contains(c)))
+                .filter(|c| !(keys.contains(c) || (**c == "created_at" && stamps.contains(c))))
                 .map(|c| format!("{0} = excluded.{0}", quote_ident(c)))
                 .collect();
             if sets.is_empty() { format!("ON CONFLICT ({target}) DO NOTHING") } else { format!("ON CONFLICT ({target}) DO UPDATE SET {}", sets.join(", ")) }
