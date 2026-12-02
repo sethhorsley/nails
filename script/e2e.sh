@@ -9,38 +9,38 @@
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
-export NAILS_PATH="$repo/crates/nails"
+export RRAILS_PATH="$repo/crates/rrails"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target}"
 
-cargo build --quiet -p nails-cli
-nails="$CARGO_TARGET_DIR/debug/nails"
+cargo build --quiet -p rrails-cli
+rrails="$CARGO_TARGET_DIR/debug/rrails"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 cd "$work"
-"$nails" new e2e_app "$@"
+"$rrails" new e2e_app "$@"
 cd e2e_app
 
 if [[ " $* " == *" postgresql "* ]]; then
   if [[ -n "${PGUSER:-}" ]]; then
     perl -0pi -e "s/  host: localhost\n/  host: localhost\n  username: $PGUSER\n  password: ${PGPASSWORD:-}\n/" config/database.yml
   fi
-  "$nails" db:create
+  "$rrails" db:create
 fi
 
-"$nails" g model Author name:string
-"$nails" g scaffold Post author:references title:string body:text published:boolean views:integer rating:float 'price:decimal{10,2}' published_on:date
-"$nails" g scaffold Comment 'commentable:references{polymorphic}' body:text
+"$rrails" g model Author name:string
+"$rrails" g scaffold Post author:references title:string body:text published:boolean views:integer rating:float 'price:decimal{10,2}' published_on:date
+"$rrails" g scaffold Comment 'commentable:references{polymorphic}' body:text
 # Like Rails, the polymorphic fixture names a placeholder type; point it at a real model.
 perl -pi -e 's/commentable_type: Commentable/commentable_type: Post/' test/fixtures/comments.yml
-"$nails" g job ProcessPost
-"$nails" g mailer Notifier welcome
+"$rrails" g job ProcessPost
+"$rrails" g mailer Notifier welcome
 if [[ " $* " != *" --api "* ]]; then
-  "$nails" g authentication
+  "$rrails" g authentication
 fi
-"$nails" db:migrate
-"$nails" test
-"$nails" runner 'Post::count()?'
+"$rrails" db:migrate
+"$rrails" test
+"$rrails" runner 'Post::count()?'
 # System tests need Chrome; here they only have to compile.
 if [[ -f test/system/main.rs ]]; then
   cargo test --quiet --test system --no-run

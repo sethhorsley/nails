@@ -1,0 +1,171 @@
+//! `rrails new APP_PATH`
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use crate::templates::app as t;
+use crate::{create_file, framework_path};
+
+/// The databases `rrails new -d` accepts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Database {
+    Sqlite,
+    Postgres,
+}
+
+/// Splits `rrails new` arguments into the app path and the database, accepting
+/// `-d NAME`, `--database NAME` and `--database=NAME` like Rails.
+fn parse(args: &[String]) -> Result<(String, Database), String> {
+    let mut path = None;
+    let mut database = "sqlite3".to_string();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "-d" || arg == "--database" {
+            database = iter.next().ok_or("Usage: rrails new APP_PATH [-d sqlite3|postgresql]")?.clone();
+        } else if let Some(value) = arg.strip_prefix("--database=") {
+            database = value.to_string();
+        } else if !arg.starts_with('-') && path.is_none() {
+            path = Some(arg.clone());
+        }
+    }
+    let path = path.ok_or("Usage: rrails new APP_PATH [--api] [-d sqlite3|postgresql]")?;
+    let database = match database.as_str() {
+        "sqlite3" | "sqlite" => Database::Sqlite,
+        "postgresql" | "postgres" => Database::Postgres,
+        other => return Err(format!("Invalid value for --database option. Supported for preconfiguration are: sqlite3, postgresql (got {other:?}).")),
+    };
+    Ok((path, database))
+}
+
+/// `config/database.yml`, as `rails new` writes it for each adapter.
+fn database_yml(name: &str, database: Database) -> String {
+    match database {
+        Database::Sqlite => crate::templates::app::DATABASE_YML_SQLITE.to_string(),
+        Database::Postgres => crate::templates::app::DATABASE_YML_POSTGRES.replace("__APP__", name),
+    }
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    let (path, database) = parse(args)?;
+    let path = path.as_str();
+    let root = PathBuf::from(path);
+    if root.join("Cargo.toml").exists() {
+        return Err(format!(
+            "Can't initialize a new RRails application within the directory of another, please change to a non-RRails directory first.\n({path} already has a Cargo.toml)"
+        ));
+    }
+    let dir = root.file_name().and_then(|n| n.to_str()).ok_or("invalid app path")?;
+    let name: String = dir.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
+    let title = cruet::to_class_case(&name);
+    let rrails = framework_path();
+    let api = args.iter().any(|a| a == "--api");
+
+    let fill = |s: &str| {
+        s.replace("__APP__", &name)
+            .replace("__TITLE__", &title)
+            .replace("__RRAILS_PATH__", &rrails.display().to_string())
+            .replace("__VERSION__", crate::VERSION)
+    };
+
+    let files: &[(&str, &str)] = &[
+        ("Cargo.toml", t::CARGO_TOML),
+        ("README.md", t::README),
+        (".gitignore", t::GITIGNORE),
+        ("src/main.rs", t::MAIN_RS),
+        ("src/lib.rs", t::LIB_RS),
+        ("test/main.rs", t::TEST_MAIN),
+        ("test/test_helper.rs", t::TEST_HELPER),
+        ("test/models/mod.rs", t::TEST_MODELS_MOD),
+        ("test/controllers/mod.rs", t::TEST_CONTROLLERS_MOD),
+        ("test/fixtures/.keep", ""),
+        ("app/mod.rs", t::APP_MOD),
+        ("app/controllers/mod.rs", t::CONTROLLERS_MOD),
+        ("app/models/mod.rs", t::MODELS_MOD),
+        ("app/jobs/mod.rs", t::JOBS_MOD),
+        ("app/mailers/mod.rs", t::MAILERS_MOD),
+        ("app/views/layouts/mailer.html.jinja", t::MAILER_LAYOUT_HTML),
+        ("app/views/layouts/mailer.text.jinja", t::MAILER_LAYOUT_TEXT),
+        ("app/views/layouts/application.html.jinja", t::LAYOUT),
+        ("config/routes.rs", t::ROUTES),
+        ("db/migrate/mod.rs", t::MIGRATE_MOD),
+        ("db/seeds.rs", t::SEEDS),
+        ("public/assets/application.css", t::APPLICATION_CSS),
+        ("public/assets/application.js", t::APPLICATION_JS),
+        ("public/robots.txt", t::ROBOTS),
+        ("storage/.keep", ""),
+        ("tmp/.keep", ""),
+        ("log/.keep", ""),
+    ];
+    // API apps skip the layout and front-end assets, like `rails new --api`.
+    let html_only = ["app/views/layouts/application.html.jinja", "public/assets/application.css", "public/assets/application.js"];
+    for (rel, contents) in files {
+        if api && html_only.contains(rel) {
+            continue;
+        }
+        let contents = if *rel == "Cargo.toml" && database == Database::Postgres {
+            contents.replace("rrails = { path = \"__RRAILS_PATH__\" }", "rrails = { path = \"__RRAILS_PATH__\", features = [\"postgres\"] }")
+        } else if api && *rel == "src/lib.rs" {
+            contents.replace("        .seeds(seeds::run)\n", "        .seeds(seeds::run)\n        .api_only()\n")
+        } else {
+            contents.to_string()
+        };
+        create_file(&root, rel, &fill(&contents))?;
+    }
+    create_file(&root, "config/database.yml", &database_yml(&name, database))?;
+    for (code, message) in [
+        ("400", "The server cannot process the request due to a client error."),
+        ("404", "The page you were looking for doesn't exist."),
+        ("422", "The change you wanted was rejected."),
+        ("500", "We're sorry, but something went wrong."),
+    ] {
+        let page = fill(t::ERROR_PAGE).replace("__CODE__", code).replace("__MESSAGE__", message);
+        create_file(&root, &format!("public/{code}.html"), &page)?;
+    }
+
+    crate::credentials::init(&root, None)?;
+
+    if !root.join(".git").exists() {
+        let ok = Command::new("git").args(["init", "-q"]).current_dir(&root).status().is_ok_and(|s| s.success());
+        if ok {
+            println!("         \x1b[1;32mrun\x1b[0m  git init from \".\"");
+        }
+    }
+    let postgres_note = if database == Database::Postgres { "  # Postgres must be running; config/database.yml has the connection.\n" } else { "" };
+    println!(
+        "\nDone! Next:\n\n  cd {path}\n{postgres_note}  rrails db:create\n  rrails generate scaffold Post title:string body:text\n  rrails db:migrate\n  rrails server\n"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_the_database_option() {
+        assert_eq!(parse(&args(&["blog"])).unwrap(), ("blog".into(), Database::Sqlite));
+        assert_eq!(parse(&args(&["-d", "postgresql", "blog"])).unwrap(), ("blog".into(), Database::Postgres));
+        assert_eq!(parse(&args(&["blog", "--database=postgresql", "--api"])).unwrap(), ("blog".into(), Database::Postgres));
+        assert_eq!(parse(&args(&["blog", "--database", "sqlite3"])).unwrap(), ("blog".into(), Database::Sqlite));
+        assert!(parse(&args(&["blog", "-d", "mysql"])).is_err());
+        assert!(parse(&args(&["-d", "postgresql"])).is_err());
+    }
+
+    #[test]
+    fn database_yml_loads_for_each_environment() {
+        let root = std::path::Path::new("/app");
+        let sqlite = database_yml("blog", Database::Sqlite);
+        for env in ["development", "test", "production"] {
+            assert_eq!(rrails::db::Config::from_yaml(root, &sqlite, env).unwrap(), rrails::db::Config::Sqlite(root.join(format!("storage/{env}.sqlite3"))));
+        }
+        let postgres = database_yml("blog", Database::Postgres);
+        for env in ["development", "test"] {
+            let config = rrails::db::Config::from_yaml(root, &postgres, env).unwrap();
+            assert_eq!(config, rrails::db::Config::Postgres(format!("dbname='blog_{env}' host='localhost'")));
+        }
+    }
+}

@@ -1,5 +1,5 @@
 name: Feature request
-description: A Rails feature Nails is missing, or an idea for one.
+description: A Rails feature RRails is missing, or an idea for one.
 labels: [enhancement]
 body:
   - type: textarea
@@ -19,5 +19,5 @@ body:
   - type: textarea
     id: shape
     attributes:
-      label: How it might look in Nails
+      label: How it might look in RRails
       description: Optional. A sketch of the Rust API, if you have one in mind.
