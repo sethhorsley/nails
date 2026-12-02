@@ -1,7 +1,7 @@
 //! `nails new APP_PATH`
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use crate::templates::app as t;
 use crate::{create_file, framework_path};
@@ -45,8 +45,8 @@ fn database_yml(name: &str, database: Database) -> String {
     }
 }
 
-/// Starts the app's first build in the background, like `rails new` running
-/// `bundle install`, so it is done or under way by the first `nails db:migrate`.
+/// Builds the app, like `rails new` running `bundle install`, so the first
+/// `nails db:migrate` doesn't sit through a silent compile.
 /// The framework's Cargo.lock pins the same dependency versions as other apps,
 /// so they reuse the shared build. Older nails versions' builds are deleted.
 fn warm_build(root: &Path, nails: &Path) -> Result<(), String> {
@@ -58,9 +58,9 @@ fn warm_build(root: &Path, nails: &Path) -> Result<(), String> {
             let _ = std::fs::remove_dir_all(old.path());
         }
     }
-    let started = Command::new("cargo").args(["build", "--quiet"]).current_dir(root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-    if started.is_ok() {
-        println!("         \x1b[1;32mrun\x1b[0m  cargo build (in the background)");
+    println!("         \x1b[1;32mrun\x1b[0m  cargo build");
+    if !Command::new("cargo").arg("build").current_dir(root).status().is_ok_and(|s| s.success()) {
+        eprintln!("cargo build failed; the app will compile on its first `nails` command.");
     }
     Ok(())
 }
