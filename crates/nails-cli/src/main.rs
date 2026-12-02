@@ -9,12 +9,13 @@ mod runner;
 mod templates;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, exit};
+use std::process::{Command, Stdio, exit};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "Usage:
   nails new APP_PATH [--api] [-d DATABASE]   Create a new Nails application
+  nails setup                                Compile the framework once, so `nails new` is quick
 
 Inside an application:
   nails generate GENERATOR [args] (g)        scaffold, model, controller, migration, job, mailer
@@ -54,6 +55,7 @@ fn main() {
     let rest = &args[1..];
     let result = match command.as_str() {
         "new" => new::run(rest),
+        "setup" => setup(),
         "generate" | "g" => app_root().and_then(|root| generate::run(&root, rest)),
         "version" | "-v" | "--version" => {
             println!("Nails {VERSION}");
@@ -105,6 +107,20 @@ fn app_root() -> Result<PathBuf, String> {
             return Err("Not inside a Nails application. Run `nails new APP_PATH` to create one.".into());
         }
     }
+}
+
+/// `nails setup`: builds an empty app into the shared build directory, so
+/// the framework and its dependencies are compiled before the first `nails new`.
+/// Run after installing or upgrading nails.
+fn setup() -> Result<(), String> {
+    let dir = std::env::temp_dir().join("nails_setup");
+    let _ = std::fs::remove_dir_all(&dir);
+    println!("Compiling the framework into {}", std::env::var("CARGO_TARGET_DIR").unwrap_or_default());
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // Only cargo's progress (stderr) shows; the generated files don't matter.
+    let built = Command::new(exe).arg("new").arg(&dir).stdout(Stdio::null()).status().is_ok_and(|s| s.success());
+    let _ = std::fs::remove_dir_all(&dir);
+    if built { Ok(()) } else { Err("nails setup failed".into()) }
 }
 
 /// Runs cargo in the app and exits with its status.
